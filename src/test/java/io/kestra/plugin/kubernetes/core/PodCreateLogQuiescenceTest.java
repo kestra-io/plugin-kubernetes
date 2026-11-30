@@ -27,9 +27,9 @@ class PodCreateLogQuiescenceTest {
     void waitsWhileLogsKeepArriving() throws Exception {
         var calls = new AtomicInteger();
         var start = Instant.parse("2026-01-01T00:00:00Z");
-        // a new log line on each of the first 20 polls (about 400ms), then nothing
+        // the first call is the initial sample, then a new log line on each of the first 20 polls (about 400ms), then nothing
         var elapsed = timed(() -> PodCreate.awaitLogQuiescence(
-            () -> start.plusSeconds(Math.min(calls.incrementAndGet(), 20)),
+            () -> start.plusSeconds(Math.min(calls.incrementAndGet(), 21)),
             MAX_WAIT,
             QUIET_PERIOD,
             POLL_INTERVAL
