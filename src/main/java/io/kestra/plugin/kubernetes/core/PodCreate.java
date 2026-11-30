@@ -4,10 +4,12 @@ import java.io.InterruptedIOException;
 import java.net.URI;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import org.slf4j.Logger;
@@ -302,8 +304,8 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
     private final Property<Boolean> resume = Property.ofValue(true);
 
     @Schema(
-        title = "Grace period for late logs",
-        description = "Duration to wait after completion before fetching final logs. Default PT30S; increase in high-throughput clusters to avoid missing trailing logs."
+        title = "Maximum grace period for late logs",
+        description = "Maximum duration to wait after completion for the log stream to go quiet before fetching final logs. The wait ends as soon as no new log line arrives for 1 second. Default PT30S; increase in high-throughput clusters to avoid missing trailing logs."
     )
     @NotNull
     @Builder.Default
@@ -317,6 +319,10 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
 
     // Short retry budget for the best-effort output-file download after a pod has already failed.
     private static final Duration FAILED_OUTPUT_FILES_RETRY_MAX_DURATION = Duration.ofSeconds(5);
+
+    // The wait for late logs ends once no log line has arrived for this long.
+    private static final Duration LOG_QUIET_PERIOD = Duration.ofSeconds(1);
+    private static final Duration LOG_QUIET_POLL_INTERVAL = Duration.ofMillis(100);
 
     // Kill handling state (internal runtime state, not user-configurable)
     @JsonIgnore
@@ -843,6 +849,34 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
     }
 
     /**
+     * Waits until no new log line has been received for {@code quietPeriod}, or until {@code maxWait} has elapsed.
+     * A pod that stops logging returns after about {@code quietPeriod} instead of always waiting {@code maxWait}.
+     *
+     * @param lastLogTimestamp timestamp of the last log line received, may return null when no log was received yet
+     */
+    static void awaitLogQuiescence(Supplier<Instant> lastLogTimestamp, Duration maxWait, Duration quietPeriod, Duration pollInterval)
+        throws InterruptedException {
+        var deadline = System.nanoTime() + maxWait.toNanos();
+        var lastSeen = lastLogTimestamp.get();
+        var quietSince = System.nanoTime();
+
+        while (true) {
+            var now = System.nanoTime();
+            if (now - quietSince >= quietPeriod.toNanos() || now >= deadline) {
+                return;
+            }
+
+            Thread.sleep(Math.max(1, Math.min(pollInterval.toMillis(), TimeUnit.NANOSECONDS.toMillis(deadline - now))));
+
+            var current = lastLogTimestamp.get();
+            if (!Objects.equals(current, lastSeen)) {
+                lastSeen = current;
+                quietSince = System.nanoTime();
+            }
+        }
+    }
+
+    /**
      * Collects late logs and returns the failure as an {@link IllegalStateException} if the pod or a
      * container failed, {@code null} otherwise. It does not throw on pod/container failure (it may still
      * throw while fetching logs), so the caller can build the {@link Output} before raising the failure
@@ -852,11 +886,17 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
         throws Exception {
         Logger logger = runContext.logger();
 
-        // Wait for async log stream (watchLog) to finish processing
-        Thread.sleep(runContext.render(this.waitForLogInterval).as(Duration.class).orElseThrow().toMillis());
+        // Wait for the async log stream (watchLog) to go quiet, at most waitForLogInterval
+        var rWaitForLogInterval = runContext.render(this.waitForLogInterval).as(Duration.class).orElseThrow();
+        awaitLogQuiescence(
+            () -> podLogService.getOutputStream() == null ? null : podLogService.getOutputStream().getLastTimestamp(),
+            rWaitForLogInterval,
+            LOG_QUIET_PERIOD,
+            LOG_QUIET_POLL_INTERVAL
+        );
 
         // Fetch any remaining logs that the watch stream may have missed
-        // Check if pod still exists after sleep (may have been deleted during sleep window)
+        // Check if pod still exists after the wait (may have been deleted during the wait window)
         Pod currentPod = PodService.podRef(client, ended).get();
         if (currentPod != null) {
             podLogService.fetchFinalLogs(client, ended, runContext);
