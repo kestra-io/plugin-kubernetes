@@ -305,12 +305,15 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
 
     @Schema(
         title = "Maximum grace period for late logs",
-        description = "Maximum duration to wait after completion for the log stream to go quiet before fetching final logs. The wait ends as soon as no new log line arrives for 1 second. Default PT30S; increase in high-throughput clusters to avoid missing trailing logs."
+        description = """
+            Maximum duration to wait after completion for the log stream to go quiet before fetching final logs.
+            The wait ends as soon as no new log line arrives for 1 second.
+            Default PT30S; increase in high-throughput clusters to avoid missing trailing logs."""
     )
     @NotNull
     @Builder.Default
     @PluginProperty(group = "execution")
-    private Property<Duration> waitForLogInterval = Property.ofValue(Duration.ofSeconds(30));
+    private Property<Duration> waitForLogInterval = Property.ofValue(DEFAULT_WAIT_FOR_LOG_INTERVAL);
 
     // Constants for file paths and working directory
     private static final String KESTRA_WORKING_DIR = "/kestra/working-dir";
@@ -320,7 +323,7 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
     // Short retry budget for the best-effort output-file download after a pod has already failed.
     private static final Duration FAILED_OUTPUT_FILES_RETRY_MAX_DURATION = Duration.ofSeconds(5);
 
-    // The wait for late logs ends once no log line has arrived for this long.
+    private static final Duration DEFAULT_WAIT_FOR_LOG_INTERVAL = Duration.ofSeconds(30);
     private static final Duration LOG_QUIET_PERIOD = Duration.ofSeconds(1);
     private static final Duration LOG_QUIET_POLL_INTERVAL = Duration.ofMillis(100);
 
@@ -848,12 +851,7 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
             .build();
     }
 
-    /**
-     * Waits until no new log line has been received for {@code quietPeriod}, or until {@code maxWait} has elapsed.
-     * A pod that stops logging returns after about {@code quietPeriod} instead of always waiting {@code maxWait}.
-     *
-     * @param lastLogTimestamp timestamp of the last log line received, may return null when no log was received yet
-     */
+    // Returns once no new log line arrived for quietPeriod, or after maxWait.
     static void awaitLogQuiescence(Supplier<Instant> lastLogTimestamp, Duration maxWait, Duration quietPeriod, Duration pollInterval)
         throws InterruptedException {
         var deadline = System.nanoTime() + maxWait.toNanos();
@@ -886,10 +884,9 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
         throws Exception {
         Logger logger = runContext.logger();
 
-        // Wait for the async log stream (watchLog) to go quiet, at most waitForLogInterval
-        var rWaitForLogInterval = runContext.render(this.waitForLogInterval).as(Duration.class).orElseThrow();
+        var rWaitForLogInterval = runContext.render(this.waitForLogInterval).as(Duration.class).orElse(DEFAULT_WAIT_FOR_LOG_INTERVAL);
         awaitLogQuiescence(
-            () -> podLogService.getOutputStream() == null ? null : podLogService.getOutputStream().getLastTimestamp(),
+            () -> podLogService.getOutputStream().getLastTimestamp(),
             rWaitForLogInterval,
             LOG_QUIET_PERIOD,
             LOG_QUIET_POLL_INTERVAL
