@@ -157,6 +157,45 @@ class PodCreateTest {
     }
 
     @Test
+    void fastExitingPodShouldNotWaitFullWaitForLogsBudget() throws Exception {
+        List<LogEntry> logs = new CopyOnWriteArrayList<>();
+        TestsUtils.receive(workerTaskLogQueue, l -> logs.add(l.getLeft()));
+
+        PodCreate task = PodCreate.builder()
+            .id(PodCreate.class.getSimpleName())
+            .type(PodCreate.class.getName())
+            .namespace(Property.ofValue("default"))
+            .spec(
+                TestUtils.convert(
+                    ObjectMeta.class,
+                    "containers:",
+                    "- name: unittest",
+                    "  image: debian:stable-slim",
+                    "  command: ",
+                    "    - 'bash' ",
+                    "    - '-c'",
+                    "    - 'printf \"a\\nlast\"'",
+                    "restartPolicy: Never"
+                )
+            )
+            .build();
+
+        RunContext runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+
+        Flow flow = TestsUtils.mockFlow();
+        Execution execution = TestsUtils.mockExecution(flow, Map.of());
+        runContext = runContextInitializer.forWorker((DefaultRunContext) runContext, WorkerTask.builder().task(task).taskRun(TestsUtils.mockTaskRun(execution, task)).build());
+
+        var start = System.nanoTime();
+        task.run(runContext);
+        var elapsed = Duration.ofNanos(System.nanoTime() - start);
+
+        // the default waitForLogInterval is 30s, a quiet pod must not wait for all of it
+        assertThat(elapsed, lessThan(Duration.ofSeconds(20)));
+        awaitLogContains(logs, "last");
+    }
+
+    @Test
     void failed() throws Exception {
         PodCreate task = PodCreate.builder()
             .id(PodCreate.class.getSimpleName())
