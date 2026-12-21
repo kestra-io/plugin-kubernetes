@@ -1,11 +1,13 @@
 package io.kestra.plugin.kubernetes;
 
 import java.io.IOException;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.*;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import org.slf4j.Logger;
@@ -14,6 +16,7 @@ import io.kestra.core.exceptions.IllegalVariableEvaluationException;
 import io.kestra.core.models.annotations.PluginProperty;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.runners.RunContext;
+import io.kestra.core.utils.IdUtils;
 import io.kestra.plugin.kubernetes.shared.models.SideCar;
 import io.kestra.plugin.kubernetes.shared.services.InstanceService;
 import io.kestra.plugin.kubernetes.shared.services.PodService;
@@ -27,6 +30,7 @@ import lombok.*;
 import lombok.experimental.SuperBuilder;
 
 import static io.kestra.core.utils.Rethrow.throwConsumer;
+import static io.kestra.core.utils.Rethrow.throwFunction;
 import static io.kestra.plugin.kubernetes.shared.services.PodService.withRetries;
 
 @SuperBuilder
@@ -547,5 +551,55 @@ public abstract class AbstractPod extends AbstractConnection {
         }
 
         return container;
+    }
+
+    /**
+     * Maps output files from the pod's working directory to Kestra internal storage.
+     *
+     * <p>
+     * This method is adapted from {@code FilesService.outputFiles()} to handle file paths
+     * containing special characters (spaces, unicode) that are URL-encoded during transfer
+     * from Kubernetes pods. The {@code pathMap} parameter preserves the mapping between
+     * sanitized paths (used internally) and original unsanitized paths (for user visibility).
+     *
+     * <p>
+     * <b>Why this exists:</b> When files are downloaded from Kubernetes pods via the exec API,
+     * paths containing spaces or special characters are URL-encoded. This method uses the pathMap
+     * to restore original file names when storing files in Kestra, ensuring users see the correct
+     * file names in task outputs.
+     *
+     * @param runContext execution context for storage access and template rendering
+     * @param outputs list of glob patterns matching files to capture (supports wildcards like {@code *.txt})
+     * @param pathMap mapping from sanitized (encoded) paths to original unsanitized relative paths
+     * @return map of original file paths to their storage URIs in Kestra's internal storage
+     * @throws Exception if file matching fails, storage upload fails, or pathMap is missing entries
+     * @throws IllegalStateException if a file path has no corresponding entry in pathMap
+     */
+    public static Map<String, URI> outputFiles(RunContext runContext, List<String> outputs, Map<Path, Path> pathMap) throws Exception {
+        List<String> renderedOutputs = outputs != null ? runContext.render(outputs) : null;
+        List<Path> allFilesMatching = runContext.workingDir().findAllFilesMatching(renderedOutputs);
+        var outputFiles = allFilesMatching.stream()
+            .map(throwFunction(path ->
+            {
+                Path unsanitizedRelative = pathMap.get(path);
+                if (unsanitizedRelative == null) {
+                    throw new IllegalStateException("No unsanitized relative file path found for " + path);
+                }
+                return new AbstractMap.SimpleEntry<>(
+                    unsanitizedRelative.toString(),
+                    runContext.storage().putFile(path.toFile(), resolveUniqueNameForFile(path))
+                );
+            }))
+            .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
+
+        if (runContext.logger().isTraceEnabled()) {
+            runContext.logger().trace("Captured {} output file(s).", allFilesMatching.size());
+        }
+
+        return outputFiles;
+    }
+
+    private static String resolveUniqueNameForFile(final Path path) {
+        return IdUtils.from(path.toString()) + "-" + path.toFile().getName();
     }
 }
