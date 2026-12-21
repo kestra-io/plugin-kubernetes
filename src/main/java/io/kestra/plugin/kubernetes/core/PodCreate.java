@@ -1,6 +1,5 @@
 package io.kestra.plugin.kubernetes.core;
 
-import java.io.InterruptedIOException;
 import java.net.URI;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -21,8 +20,6 @@ import io.kestra.core.models.flows.State;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.models.tasks.RunnableTask;
 import io.kestra.core.models.tasks.RunnableTaskException;
-import io.kestra.core.models.tasks.runners.AbstractLogConsumer;
-import io.kestra.core.models.tasks.runners.DefaultLogConsumer;
 import io.kestra.core.models.tasks.runners.PluginUtilsService;
 import io.kestra.core.models.tasks.runners.ScriptService;
 import io.kestra.core.runners.RunContext;
@@ -33,19 +30,15 @@ import io.kestra.plugin.kubernetes.shared.models.Connection;
 import io.kestra.plugin.kubernetes.shared.services.InstanceService;
 import io.kestra.plugin.kubernetes.shared.services.PodLogService;
 import io.kestra.plugin.kubernetes.shared.services.PodService;
-import io.kestra.plugin.kubernetes.shared.watchers.PodWatcher;
 
 import io.fabric8.kubernetes.api.model.*;
 import io.fabric8.kubernetes.client.Config;
 import io.fabric8.kubernetes.client.KubernetesClient;
-import io.fabric8.kubernetes.client.Watch;
 import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.constraints.NotNull;
 import lombok.*;
 import lombok.experimental.SuperBuilder;
 import lombok.extern.slf4j.Slf4j;
-
-import static io.kestra.plugin.kubernetes.shared.services.PodService.waitForCompletion;
 
 /**
  * Creates and manages a Kubernetes pod, handling its complete lifecycle from creation to cleanup.
@@ -314,10 +307,7 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
     private static final String WORKING_DIR_VAR = "workingDir";
     private static final String OUTPUT_FILES_VAR = "outputFiles";
 
-    // Short retry budget for the best-effort output-file download after a pod has already failed.
-    private static final Duration FAILED_OUTPUT_FILES_RETRY_MAX_DURATION = Duration.ofSeconds(5);
-
-    private static final Duration DEFAULT_WAIT_FOR_LOG_INTERVAL = Duration.ofSeconds(30);
+    static final Duration DEFAULT_WAIT_FOR_LOG_INTERVAL = Duration.ofSeconds(30);
 
     // Kill handling state (internal runtime state, not user-configurable)
     @JsonIgnore
@@ -330,26 +320,9 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
     private volatile Config currentConfig;
 
     /**
-     * Executes the pod lifecycle: validate input files, find or create the pod, wait for it and upload
-     * input files, stream logs, wait for completion, download output files, then clean up.
-     * See the private step methods for each phase.
-     *
-     * <p>
-     * <b>Thread Safety:</b> This method can be interrupted via {@link #kill()}, which will attempt
-     * to delete the pod. The interrupt flag is temporarily cleared during cleanup to ensure
-     * pod deletion succeeds even when the thread is interrupted.
-     *
-     * <p>
-     * <b>Error Handling:</b> If the pod fails or times out, this method throws an exception
-     * after attempting cleanup. The pod is deleted (if delete=true) regardless of success or failure.
-     *
-     * @param runContext the execution context providing access to variables, storage, and logging
-     * @return Output containing pod metadata, status, output files, and any variables extracted from logs
-     * @throws Exception if pod creation fails, times out, or terminates with a non-zero exit code
-     * @throws IllegalStateException if input files are invalid or if pod fails to reach Running state
-     * @throws RunnableTaskException if the pod or a container exits non-zero after completion; carries the Output so vars are not lost
-     * @throws InterruptedException if the task is interrupted and returns null
-     * @see #kill() for handling task interruption
+     * Validates input files, finds or creates the pod, then delegates the lifecycle to {@link PodRun}.
+     * The interrupt flag is cleared during cleanup so the pod deletion succeeds, and a failing pod
+     * throws a {@link RunnableTaskException} carrying the Output so parsed vars survive (issue #322).
      */
     @Override
     public PodCreate.Output run(RunContext runContext) throws Exception {
@@ -379,7 +352,12 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
                 Pod pod = findOrCreatePod(runContext, client, namespace, additionalVars, logger);
                 currentPodName.set(pod.getMetadata().getName());
 
-                return runPod(runContext, client, podLogService, pod, additionalVars, validatedInputFiles, rWaitUntilRunning);
+                return new PodRun(
+                    runContext, client, podLogService, killed,
+                    this.outputFiles, this.waitRunning, this.waitForLogInterval, this.delete,
+                    SIDECAR_FILES_CONTAINER_NAME, ENDED_MARKER,
+                    () -> listOptions(runContext), this::uploadInputFiles, this::downloadOutputFiles
+                ).run(pod, additionalVars, validatedInputFiles, INIT_FILES_CONTAINER_NAME, rWaitUntilRunning);
             }
         } finally {
             killed.set(false);
@@ -430,214 +408,16 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
         return validatedInputFiles;
     }
 
-    private Output runPod(
-        RunContext runContext,
-        KubernetesClient client,
-        PodLogService podLogService,
-        Pod initialPod,
-        Map<String, Object> additionalVars,
-        Map<String, String> validatedInputFiles,
-        Duration rWaitUntilRunning) throws Exception {
-        Logger logger = runContext.logger();
-        // The phases reassign the pod; cleanup must see the latest reference
-        AtomicReference<Pod> currentPod = new AtomicReference<>(initialPod);
-
-        try (Watch ignored = PodService.podRef(client, initialPod).watch(listOptions(runContext), new PodWatcher(logger))) {
-            try {
-                return runPhases(runContext, client, podLogService, currentPod, additionalVars, validatedInputFiles, rWaitUntilRunning);
-            } finally {
-                cleanup(runContext, client, currentPod.get(), logger);
-            }
-        } catch (InterruptedException | InterruptedIOException e) {
-            logger.info("Task was interrupted.");
-            Thread.currentThread().interrupt();
-            return null;
-        }
-    }
-
-    private Output runPhases(
-        RunContext runContext,
-        KubernetesClient client,
-        PodLogService podLogService,
-        AtomicReference<Pod> currentPod,
-        Map<String, Object> additionalVars,
-        Map<String, String> validatedInputFiles,
-        Duration rWaitUntilRunning) throws Exception {
-        Logger logger = runContext.logger();
-
-        currentPod.set(awaitReadyAndUpload(runContext, client, currentPod.get(), validatedInputFiles, rWaitUntilRunning));
-
-        // Set up log consumer for output parsing (used by both watch and fetchFinalLogs)
-        AbstractLogConsumer logConsumer = new DefaultLogConsumer(runContext);
-        podLogService.setLogConsumer(logConsumer);
-
-        failIfNotStarted(runContext, client, podLogService, currentPod.get(), logConsumer);
-
-        // Wait for containers to start (Running) or pod to reach terminal state (Succeeded/Failed/Unknown)
-        // This ensures we proceed with log collection regardless of pod outcome
-        currentPod.set(PodService.waitForContainersStartedOrCompleted(client, logger, currentPod.get(), rWaitUntilRunning));
-        Pod pod = currentPod.get();
-
-        Pod ended = streamAndWait(runContext, client, podLogService, pod, logConsumer);
-
-        var rWaitForLogInterval = runContext.render(this.waitForLogInterval).as(Duration.class).orElse(DEFAULT_WAIT_FOR_LOG_INTERVAL);
-        IllegalStateException failure = PodCompletion.handleEnd(
-            ended, runContext, this.outputFiles != null, client, podLogService, logConsumer, rWaitForLogInterval, SIDECAR_FILES_CONTAINER_NAME
-        );
-
-        Map<String, URI> capturedOutputFiles = collectOutputFiles(runContext, client, pod, additionalVars, failure != null);
-
-        Output builtOutput = PodCompletion.buildOutput(ended, logConsumer, capturedOutputFiles);
-
-        if (failure != null) {
-            throw new RunnableTaskException(failure.getMessage(), failure, builtOutput);
-        }
-
-        return builtOutput;
-    }
-
-    // Skips init-container setup and waitForPodReady for pods already running or completed (e.g. on resume).
-    // Snapshot phase from the list call - fast-path GET in waitForContainersStartedOrCompleted is authoritative.
-    private Pod awaitReadyAndUpload(RunContext runContext, KubernetesClient client, Pod pod, Map<String, String> validatedInputFiles, Duration rWaitUntilRunning)
-        throws Exception {
-        var podPhase = Optional.ofNullable(pod.getStatus()).map(io.fabric8.kubernetes.api.model.PodStatus::getPhase).orElse(null);
-        if (PodService.PodPhase.RUNNING.value().equals(podPhase) || PodService.isCompletedPhase(podPhase)) {
-            return pod;
-        }
-
-        // Files already validated and created before pod creation: wait for init container and upload them
-        if (validatedInputFiles != null) {
-            pod = PodService.waitForInitContainerRunning(client, pod, INIT_FILES_CONTAINER_NAME, rWaitUntilRunning);
-            this.uploadInputFiles(runContext, PodService.podRef(client, pod), runContext.logger(), validatedInputFiles.keySet());
-        }
-
-        return PodService.waitForPodReady(client, pod, rWaitUntilRunning);
-    }
-
-    private void failIfNotStarted(RunContext runContext, KubernetesClient client, PodLogService podLogService, Pod pod, AbstractLogConsumer logConsumer)
-        throws Exception {
-        if (pod.getStatus() == null) {
-            return;
-        }
-        if (PodService.PodPhase.FAILED.value().equals(pod.getStatus().getPhase()) || PodService.hasNonTransientWaitingContainer(pod)) {
-            if (PodService.hasAnyContainerStarted(pod)) {
-                podLogService.fetchFinalLogs(client, pod, runContext);
-            }
-            PodService.logPodEvents(client, pod, runContext.logger(), logConsumer);
-            // A pod that exits before ContainersReady is observed lands here; build the Output
-            // so vars already parsed by fetchFinalLogs survive the failure (issue #322).
-            IllegalStateException failure = PodService.failedMessage(pod);
-            throw new RunnableTaskException(failure.getMessage(), failure, PodCompletion.buildOutput(pod, logConsumer, null));
-        }
-    }
-
-    private Pod streamAndWait(RunContext runContext, KubernetesClient client, PodLogService podLogService, Pod pod, AbstractLogConsumer logConsumer)
-        throws Exception {
-        Logger logger = runContext.logger();
-
-        // Only start log streaming if pod is actually running
-        // For pods that complete quickly, fetchFinalLogs will handle log collection
-        if (pod.getStatus() != null && PodService.PodPhase.RUNNING.value().equals(pod.getStatus().getPhase())) {
-            podLogService.watch(client, pod, logConsumer, runContext);
-        }
-
-        var waitRunningValue = runContext.render(this.waitRunning).as(Duration.class).orElseThrow();
-
-        if (this.outputFiles != null) {
-            return PodService.waitForCompletionExcept(client, logger, pod, waitRunningValue, SIDECAR_FILES_CONTAINER_NAME);
-        }
-        return waitForCompletion(client, logger, pod, waitRunningValue);
-    }
-
-    private Map<String, URI> collectOutputFiles(RunContext runContext, KubernetesClient client, Pod pod, Map<String, Object> additionalVars, boolean podFailed)
-        throws Exception {
-        if (this.outputFiles == null) {
-            return null;
-        }
-
-        var podRef = PodService.podRef(client, pod);
-        Logger logger = runContext.logger();
-        try {
-            // Full retry budget on success; a short one on failure so an already-failed pod
-            // does not burn the whole ~60s window for best-effort output files.
-            Duration downloadRetryBudget = podFailed
-                ? FAILED_OUTPUT_FILES_RETRY_MAX_DURATION
-                : PodService.DEFAULT_RETRY_MAX_DURATION;
-            Map<Path, Path> pathMap = this.downloadOutputFiles(runContext, podRef, logger, additionalVars, downloadRetryBudget);
-            return outputFiles(runContext, runContext.render(this.outputFiles).asList(String.class), pathMap);
-        } catch (Exception e) {
-            // On success a download error is a real failure and must propagate.
-            if (!podFailed) {
-                throw e;
-            }
-            logger.warn("Unable to download output files after pod failure: {}", e.getMessage(), e);
-            return null;
-        }
-    }
-
-    private void cleanup(RunContext runContext, KubernetesClient client, Pod pod, Logger logger) throws IllegalVariableEvaluationException {
-        PodCompletion.signalSidecar(runContext, client, pod, logger, SIDECAR_FILES_CONTAINER_NAME, ENDED_MARKER);
-
-        // Delete the pod if not already killed externally (kill() deletes the pod itself)
-        if (!killed.get()) {
-            // Clear interrupt status before deletion to ensure the delete operation can complete
-            // When a task timeout occurs, the thread is interrupted, but we still need to clean up resources
-            boolean wasInterrupted = Thread.interrupted();
-            try {
-                delete(client, logger, pod, runContext);
-            } finally {
-                // Restore interrupt status after cleanup
-                if (wasInterrupted) {
-                    Thread.currentThread().interrupt();
-                }
-            }
-        }
-    }
-
-    /**
-     * Finds an existing pod to resume or creates a new pod.
-     *
-     * <p>
-     * When {@code resume=true}, resumes the most recent resumable pod matching the taskrun ID,
-     * whatever attempt created it (so a RESUBMITTED task reconnects, see issue #249). Other
-     * non-terminal pods of the taskrun are deleted. Creates a new pod when none is resumable.
-     *
-     * @param runContext execution context for rendering properties and accessing variables
-     * @param client Kubernetes client for pod operations
-     * @param namespace namespace to search for or create the pod in
-     * @param additionalVars additional variables to use for pod template rendering
-     * @param logger logger for diagnostic messages
-     * @return the pod to use (either found for resumption or newly created)
-     * @throws Exception if pod creation fails or label selector construction fails
-     */
+    // Resumes a pod of the same taskrun when possible (issue #249), otherwise creates a new one
     private Pod findOrCreatePod(
         RunContext runContext,
         KubernetesClient client,
         String namespace,
         Map<String, Object> additionalVars,
         Logger logger) throws Exception {
-        if (runContext.render(this.resume).as(Boolean.class).orElseThrow()) {
-            // Safe cast: runContext.getVariables() returns Map<String, Object> where "taskrun" is always a Map
-            @SuppressWarnings("unchecked")
-            Map<String, Object> taskrun = (Map<String, Object>) runContext.getVariables().get("taskrun");
-            String taskrunId = ScriptService.normalize(String.valueOf(taskrun.get("id")));
-            String attempt = ScriptService.normalize(String.valueOf(taskrun.get("attemptsCount")));
-            String labelSelector = "kestra.io/taskrun-id=" + taskrunId;
-
-            var existingPods = client.pods()
-                .inNamespace(namespace)
-                .list(new ListOptionsBuilder().withLabelSelector(labelSelector).build())
-                .getItems();
-
-            var resumed = PodResumeSelector.select(existingPods, attempt);
-
-            boolean rDelete = runContext.render(this.delete).as(Boolean.class).orElse(true);
-            PodResumeSelector.deleteStalePods(client, existingPods, resumed, rDelete, taskrunId, logger);
-
-            if (resumed != null) {
-                logger.info("Pod '{}' is resumed from an already running pod", resumed.getMetadata().getName());
-                return resumed;
-            }
+        Pod resumed = PodResumeSelector.findResumable(runContext, client, namespace, this.resume, this.delete, logger);
+        if (resumed != null) {
+            return resumed;
         }
 
         // Create new pod if resume is disabled or no suitable pod was found
@@ -697,39 +477,6 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
         );
     }
 
-    /**
-     * Removes user-provided containers whose names conflict with Kestra's reserved file-transfer containers.
-     * This ensures that when inputFiles or outputFiles are configured, Kestra can safely inject its own
-     * init-files and out-files containers without duplicates. A warning is logged for each removed container.
-     */
-    private void removeReservedContainers(PodSpec spec, Logger logger) {
-        var reserved = Set.of(INIT_FILES_CONTAINER_NAME, SIDECAR_FILES_CONTAINER_NAME);
-        var containers = spec.getContainers();
-        var toRemove = containers.stream()
-            .filter(c -> reserved.contains(c.getName()))
-            .toList();
-        toRemove.forEach(c ->
-        {
-            logger.warn(
-                "User-provided container '{}' uses a name reserved by Kestra for file transfer. " +
-                    "It will be replaced by Kestra's own container.",
-                c.getName()
-            );
-            containers.remove(c);
-        });
-    }
-
-    private void delete(KubernetesClient client, Logger logger, Pod pod, RunContext runContext) throws IllegalVariableEvaluationException {
-        if (runContext.render(delete).as(Boolean.class).orElseThrow()) {
-            try {
-                PodService.podRef(client, pod).delete();
-                logger.info("Pod '{}' is deleted", pod.getMetadata().getName());
-            } catch (Throwable e) {
-                logger.warn("Unable to delete pod '{}'", pod.getMetadata().getName(), e);
-            }
-        }
-    }
-
     @Builder
     @Getter
     public static class Output implements io.kestra.core.models.tasks.Output {
@@ -779,33 +526,8 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
     }
 
     /**
-     * Terminates the running pod immediately when the task is killed.
-     *
-     * <p>
-     * This method is called by the Kestra framework when a task needs to be terminated,
-     * typically due to:
-     * <ul>
-     * <li>Task-level timeout configured in the flow</li>
-     * <li>Manual task cancellation by a user</li>
-     * <li>Execution cancellation</li>
-     * </ul>
-     *
-     * <p>
-     * <b>Thread Safety:</b> This method uses {@link AtomicBoolean#compareAndSet(boolean, boolean)}
-     * to ensure the pod is deleted exactly once, even if kill() is called multiple times or
-     * concurrently from different threads.
-     *
-     * <p>
-     * <b>Grace Period:</b> The pod is deleted with a grace period of 0 seconds, which forces
-     * immediate termination. This is intentional for kill operations to stop the pod as quickly
-     * as possible without waiting for graceful shutdown.
-     *
-     * <p>
-     * <b>Error Handling:</b> If pod deletion fails (e.g., pod already deleted, API error),
-     * the error is logged but not thrown, allowing the kill operation to complete without
-     * disrupting the task cancellation process.
-     *
-     * @see #run(RunContext) for the main execution flow that this method interrupts
+     * Deletes the running pod with a grace period of 0 when the task is killed (timeout, cancellation).
+     * The AtomicBoolean guard makes the deletion happen once; failures are logged, never thrown.
      */
     @Override
     public void kill() {

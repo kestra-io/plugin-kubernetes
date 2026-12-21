@@ -2,12 +2,18 @@ package io.kestra.plugin.kubernetes.core;
 
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import org.slf4j.Logger;
 
+import io.kestra.core.exceptions.IllegalVariableEvaluationException;
+import io.kestra.core.models.property.Property;
+import io.kestra.core.models.tasks.runners.ScriptService;
+import io.kestra.core.runners.RunContext;
 import io.kestra.plugin.kubernetes.shared.services.PodService;
 
+import io.fabric8.kubernetes.api.model.ListOptionsBuilder;
 import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.client.KubernetesClient;
 
@@ -17,6 +23,39 @@ import io.fabric8.kubernetes.client.KubernetesClient;
 final class PodResumeSelector {
 
     private PodResumeSelector() {
+    }
+
+    /**
+     * Resumes the most recent resumable pod of the taskrun, whatever attempt created it (so a RESUBMITTED
+     * task reconnects, see issue #249), and deletes its stale siblings. Returns {@code null} when resume
+     * is disabled or no pod is resumable, so the caller creates a new one.
+     */
+    static Pod findResumable(RunContext runContext, KubernetesClient client, String namespace, Property<Boolean> resume, Property<Boolean> delete, Logger logger)
+        throws IllegalVariableEvaluationException {
+        if (!runContext.render(resume).as(Boolean.class).orElseThrow()) {
+            return null;
+        }
+
+        // Safe cast: runContext.getVariables() returns Map<String, Object> where "taskrun" is always a Map
+        @SuppressWarnings("unchecked")
+        Map<String, Object> taskrun = (Map<String, Object>) runContext.getVariables().get("taskrun");
+        String taskrunId = ScriptService.normalize(String.valueOf(taskrun.get("id")));
+        String attempt = ScriptService.normalize(String.valueOf(taskrun.get("attemptsCount")));
+
+        var existingPods = client.pods()
+            .inNamespace(namespace)
+            .list(new ListOptionsBuilder().withLabelSelector("kestra.io/taskrun-id=" + taskrunId).build())
+            .getItems();
+
+        var resumed = select(existingPods, attempt);
+
+        boolean rDelete = runContext.render(delete).as(Boolean.class).orElse(true);
+        deleteStalePods(client, existingPods, resumed, rDelete, taskrunId, logger);
+
+        if (resumed != null) {
+            logger.info("Pod '{}' is resumed from an already running pod", resumed.getMetadata().getName());
+        }
+        return resumed;
     }
 
     /**
