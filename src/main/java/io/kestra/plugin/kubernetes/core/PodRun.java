@@ -26,6 +26,7 @@ import io.kestra.plugin.kubernetes.shared.watchers.PodWatcher;
 
 import io.fabric8.kubernetes.api.model.ListOptions;
 import io.fabric8.kubernetes.api.model.Pod;
+import io.fabric8.kubernetes.api.model.PodStatus;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.Watch;
 import io.fabric8.kubernetes.client.dsl.PodResource;
@@ -107,7 +108,7 @@ final class PodRun {
     PodCreate.Output run(Pod initialPod, Map<String, Object> additionalVars, Map<String, String> validatedInputFiles, String initContainerName, Duration rWaitUntilRunning)
         throws Exception {
         // The phases reassign the pod; cleanup must see the latest reference
-        AtomicReference<Pod> currentPod = new AtomicReference<>(initialPod);
+        var currentPod = new AtomicReference<>(initialPod);
 
         try (Watch ignored = PodService.podRef(client, initialPod).watch(listOptions.get(), new PodWatcher(logger))) {
             try {
@@ -139,9 +140,9 @@ final class PodRun {
         // Wait for containers to start (Running) or pod to reach terminal state (Succeeded/Failed/Unknown)
         // This ensures we proceed with log collection regardless of pod outcome
         currentPod.set(PodService.waitForContainersStartedOrCompleted(client, logger, currentPod.get(), rWaitUntilRunning));
-        Pod pod = currentPod.get();
+        var pod = currentPod.get();
 
-        Pod ended = streamAndWait(pod, logConsumer);
+        var ended = streamAndWait(pod, logConsumer);
 
         var rWaitForLogInterval = runContext.render(this.waitForLogInterval).as(Duration.class).orElse(PodCreate.DEFAULT_WAIT_FOR_LOG_INTERVAL);
         IllegalStateException failure = PodCompletion.handleEnd(
@@ -163,7 +164,7 @@ final class PodRun {
     // Snapshot phase from the list call - fast-path GET in waitForContainersStartedOrCompleted is authoritative.
     private Pod awaitReadyAndUpload(Pod pod, Map<String, String> validatedInputFiles, String initContainerName, Duration rWaitUntilRunning)
         throws Exception {
-        var podPhase = Optional.ofNullable(pod.getStatus()).map(io.fabric8.kubernetes.api.model.PodStatus::getPhase).orElse(null);
+        var podPhase = Optional.ofNullable(pod.getStatus()).map(PodStatus::getPhase).orElse(null);
         if (PodService.PodPhase.RUNNING.value().equals(podPhase) || PodService.isCompletedPhase(podPhase)) {
             return pod;
         }
@@ -200,12 +201,12 @@ final class PodRun {
             podLogService.watch(client, pod, logConsumer, runContext);
         }
 
-        var waitRunningValue = runContext.render(this.waitRunning).as(Duration.class).orElseThrow();
+        var rWaitRunning = runContext.render(this.waitRunning).as(Duration.class).orElseThrow();
 
         if (this.outputFiles != null) {
-            return PodService.waitForCompletionExcept(client, logger, pod, waitRunningValue, sidecarContainerName);
+            return PodService.waitForCompletionExcept(client, logger, pod, rWaitRunning, sidecarContainerName);
         }
-        return waitForCompletion(client, logger, pod, waitRunningValue);
+        return waitForCompletion(client, logger, pod, rWaitRunning);
     }
 
     private Map<String, URI> collectOutputFiles(Pod pod, Map<String, Object> additionalVars, boolean podFailed) throws Exception {

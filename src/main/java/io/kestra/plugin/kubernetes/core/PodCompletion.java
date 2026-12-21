@@ -61,13 +61,13 @@ final class PodCompletion {
      * and keep the original exception as the cause.
      */
     static IllegalStateException handleEnd(Pod ended, RunContext runContext, boolean hasOutputFiles, KubernetesClient client, PodLogService podLogService, AbstractLogConsumer logConsumer,
-        Duration waitForLogInterval, String sidecarContainerName)
+        Duration rWaitForLogInterval, String sidecarContainerName)
         throws Exception {
         Logger logger = runContext.logger();
 
         awaitLogQuiescence(
             () -> podLogService.getOutputStream().getLastTimestamp(),
-            waitForLogInterval,
+            rWaitForLogInterval,
             LOG_QUIET_PERIOD,
             LOG_QUIET_POLL_INTERVAL
         );

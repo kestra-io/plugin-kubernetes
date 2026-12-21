@@ -415,7 +415,7 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
         String namespace,
         Map<String, Object> additionalVars,
         Logger logger) throws Exception {
-        Pod resumed = PodResumeSelector.findResumable(runContext, client, namespace, this.resume, this.delete, logger);
+        var resumed = PodResumeSelector.findResumable(runContext, client, namespace, this.resume, this.delete, logger);
         if (resumed != null) {
             return resumed;
         }
