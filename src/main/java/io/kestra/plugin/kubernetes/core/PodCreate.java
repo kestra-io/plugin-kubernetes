@@ -1,7 +1,6 @@
 package io.kestra.plugin.kubernetes.core;
 
 import java.net.URI;
-import java.nio.file.Path;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -336,14 +335,14 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
                 : null;
 
             super.init(runContext);
-            Map<String, Object> additionalVars = buildAdditionalVars(runContext);
+            var additionalVars = buildAdditionalVars(runContext);
 
             String namespace = runContext.render(this.namespace).as(String.class).orElseThrow();
             Logger logger = runContext.logger();
 
             this.currentNamespace = namespace;
 
-            Map<String, String> validatedInputFiles = prepareInputFiles(runContext, additionalVars);
+            var validatedInputFiles = prepareInputFiles(runContext, additionalVars);
 
             try (
                 KubernetesClient client = PodService.client(currentConfig);
@@ -352,12 +351,22 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
                 Pod pod = findOrCreatePod(runContext, client, namespace, additionalVars, logger);
                 currentPodName.set(pod.getMetadata().getName());
 
-                return new PodRun(
-                    runContext, client, podLogService, killed,
-                    this.outputFiles, this.waitRunning, this.waitForLogInterval, this.delete,
-                    SIDECAR_FILES_CONTAINER_NAME, ENDED_MARKER,
-                    () -> listOptions(runContext), this::uploadInputFiles, this::downloadOutputFiles
-                ).run(pod, additionalVars, validatedInputFiles, INIT_FILES_CONTAINER_NAME, rWaitUntilRunning);
+                return PodRun.builder()
+                    .runContext(runContext)
+                    .client(client)
+                    .podLogService(podLogService)
+                    .killed(killed)
+                    .outputFiles(this.outputFiles)
+                    .waitRunning(this.waitRunning)
+                    .waitForLogInterval(this.waitForLogInterval)
+                    .delete(this.delete)
+                    .sidecarContainerName(SIDECAR_FILES_CONTAINER_NAME)
+                    .endedMarker(ENDED_MARKER)
+                    .listOptions(() -> listOptions(runContext))
+                    .inputUploader(this::uploadInputFiles)
+                    .outputDownloader(this::downloadOutputFiles)
+                    .build()
+                    .run(pod, additionalVars, validatedInputFiles, INIT_FILES_CONTAINER_NAME, rWaitUntilRunning);
             }
         } finally {
             killed.set(false);
@@ -426,14 +435,6 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
         return pod;
     }
 
-    /**
-     * Maps output files from the pod's working directory to Kestra internal storage.
-     * Delegates to {@link AbstractPod#outputFiles(RunContext, List, Map)}, kept here as public API.
-     */
-    public static Map<String, URI> outputFiles(RunContext runContext, List<String> outputs, Map<Path, Path> pathMap) throws Exception {
-        return AbstractPod.outputFiles(runContext, outputs, pathMap);
-    }
-
     private Pod createPod(RunContext runContext, KubernetesClient client, String namespace, Map<String, Object> additionalVars)
         throws java.io.IOException, io.kestra.core.exceptions.IllegalVariableEvaluationException {
         ObjectMeta metadata = InstanceService.fromMap(
@@ -475,6 +476,28 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
             "pod",
             () -> client.pods().inNamespace(namespace).resource(pod).create()
         );
+    }
+
+    /**
+     * Removes user-provided containers whose names conflict with Kestra's reserved file-transfer containers.
+     * This ensures that when inputFiles or outputFiles are configured, Kestra can safely inject its own
+     * init-files and out-files containers without duplicates. A warning is logged for each removed container.
+     */
+    private void removeReservedContainers(PodSpec spec, Logger logger) {
+        var reserved = Set.of(INIT_FILES_CONTAINER_NAME, SIDECAR_FILES_CONTAINER_NAME);
+        var containers = spec.getContainers();
+        var toRemove = containers.stream()
+            .filter(c -> reserved.contains(c.getName()))
+            .toList();
+        toRemove.forEach(c ->
+        {
+            logger.warn(
+                "User-provided container '{}' uses a name reserved by Kestra for file transfer. " +
+                    "It will be replaced by Kestra's own container.",
+                c.getName()
+            );
+            containers.remove(c);
+        });
     }
 
     @Builder

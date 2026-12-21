@@ -575,7 +575,7 @@ public abstract class AbstractPod extends AbstractConnection {
      * @throws Exception if file matching fails, storage upload fails, or pathMap is missing entries
      * @throws IllegalStateException if a file path has no corresponding entry in pathMap
      */
-    protected static Map<String, URI> outputFiles(RunContext runContext, List<String> outputs, Map<Path, Path> pathMap) throws Exception {
+    public static Map<String, URI> outputFiles(RunContext runContext, List<String> outputs, Map<Path, Path> pathMap) throws Exception {
         List<String> renderedOutputs = outputs != null ? runContext.render(outputs) : null;
         List<Path> allFilesMatching = runContext.workingDir().findAllFilesMatching(renderedOutputs);
         var outputFiles = allFilesMatching.stream()
@@ -601,27 +601,5 @@ public abstract class AbstractPod extends AbstractConnection {
 
     private static String resolveUniqueNameForFile(final Path path) {
         return IdUtils.from(path.toString()) + "-" + path.toFile().getName();
-    }
-
-    /**
-     * Removes user-provided containers whose names conflict with Kestra's reserved file-transfer containers.
-     * This ensures that when inputFiles or outputFiles are configured, Kestra can safely inject its own
-     * init-files and out-files containers without duplicates. A warning is logged for each removed container.
-     */
-    protected static void removeReservedContainers(PodSpec spec, Logger logger) {
-        var reserved = Set.of(INIT_FILES_CONTAINER_NAME, SIDECAR_FILES_CONTAINER_NAME);
-        var containers = spec.getContainers();
-        var toRemove = containers.stream()
-            .filter(c -> reserved.contains(c.getName()))
-            .toList();
-        toRemove.forEach(c ->
-        {
-            logger.warn(
-                "User-provided container '{}' uses a name reserved by Kestra for file transfer. " +
-                    "It will be replaced by Kestra's own container.",
-                c.getName()
-            );
-            containers.remove(c);
-        });
     }
 }

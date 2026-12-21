@@ -30,6 +30,7 @@ import io.fabric8.kubernetes.api.model.PodStatus;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.Watch;
 import io.fabric8.kubernetes.client.dsl.PodResource;
+import lombok.Builder;
 
 import static io.kestra.plugin.kubernetes.shared.services.PodService.waitForCompletion;
 
@@ -74,7 +75,7 @@ final class PodRun {
     private final InputUploader inputUploader;
     private final OutputDownloader outputDownloader;
 
-    @SuppressWarnings("java:S107")
+    @Builder
     PodRun(
         RunContext runContext,
         KubernetesClient client,
@@ -145,7 +146,7 @@ final class PodRun {
         var ended = streamAndWait(pod, logConsumer);
 
         var rWaitForLogInterval = runContext.render(this.waitForLogInterval).as(Duration.class).orElse(PodCreate.DEFAULT_WAIT_FOR_LOG_INTERVAL);
-        IllegalStateException failure = PodCompletion.handleEnd(
+        var failure = PodCompletion.handleEnd(
             ended, runContext, this.outputFiles != null, client, podLogService, logConsumer, rWaitForLogInterval, sidecarContainerName
         );
 
