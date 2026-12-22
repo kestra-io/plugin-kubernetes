@@ -20,6 +20,8 @@ import io.kestra.plugin.kubernetes.shared.services.PodService;
 import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.client.KubernetesClient;
 
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.SIDECAR_FILES_CONTAINER_NAME;
+
 /**
  * End-of-run steps of {@link PodCreate} that need no task properties.
  */
@@ -61,7 +63,7 @@ final class PodCompletion {
      * and keep the original exception as the cause.
      */
     static IllegalStateException handleEnd(Pod ended, RunContext runContext, boolean hasOutputFiles, KubernetesClient client, PodLogService podLogService, AbstractLogConsumer logConsumer,
-        Duration rWaitForLogInterval, String sidecarContainerName)
+        Duration rWaitForLogInterval)
         throws Exception {
         Logger logger = runContext.logger();
 
@@ -90,7 +92,7 @@ final class PodCompletion {
             // For pods with outputFiles, check container exit codes
             // (pod phase stays "Running" due to sidecar container)
             try {
-                PodService.checkContainerFailures(ended, sidecarContainerName, logger);
+                PodService.checkContainerFailures(ended, SIDECAR_FILES_CONTAINER_NAME, logger);
             } catch (IllegalStateException e) {
                 return e;
             }
@@ -114,27 +116,5 @@ final class PodCompletion {
             .vars(logConsumer.getOutputs())
             .outputFiles(outputFiles)
             .build();
-    }
-
-    /**
-     * Signals the sidecar to exit gracefully before pod deletion. The sidecar container only exists when
-     * outputFiles is configured. Never throws: the pod might already be terminating.
-     */
-    static void signalSidecar(RunContext runContext, KubernetesClient client, Pod pod, Logger logger, String sidecarContainerName, String endedMarker) {
-        boolean hasSidecar = pod.getSpec().getContainers().stream()
-            .anyMatch(container -> sidecarContainerName.equals(container.getName()));
-
-        if (hasSidecar) {
-            try {
-                PodService.uploadMarker(
-                    runContext, PodService.podRef(client, pod),
-                    logger, endedMarker, sidecarContainerName
-                );
-                logger.debug("Signaled sidecar to exit gracefully before pod deletion");
-            } catch (Exception markerException) {
-                // Failure is acceptable - pod might already be terminating
-                logger.debug("Could not signal sidecar (pod may be terminating): {}", markerException.getMessage());
-            }
-        }
     }
 }

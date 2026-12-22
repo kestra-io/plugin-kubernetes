@@ -31,6 +31,14 @@ import lombok.experimental.SuperBuilder;
 
 import static io.kestra.core.utils.Rethrow.throwConsumer;
 import static io.kestra.core.utils.Rethrow.throwFunction;
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.ENDED_MARKER;
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.FILES_MOUNT_PATH;
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.FILES_VOLUME_NAME;
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.INIT_FILES_CONTAINER_NAME;
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.READY_MARKER;
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.SIDECAR_FILES_CONTAINER_NAME;
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.WORKING_DIR;
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.waitForMarkerCommand;
 import static io.kestra.plugin.kubernetes.shared.services.PodService.withRetries;
 
 @SuperBuilder
@@ -39,14 +47,6 @@ import static io.kestra.plugin.kubernetes.shared.services.PodService.withRetries
 @Getter
 @NoArgsConstructor
 public abstract class AbstractPod extends AbstractConnection {
-    protected static final String INIT_FILES_CONTAINER_NAME = "init-files";
-    protected static final String SIDECAR_FILES_CONTAINER_NAME = "out-files";
-    protected static final String FILES_VOLUME_NAME = "kestra-files";
-
-    // Constants for marker files used in file transfer coordination
-    protected static final String READY_MARKER = "ready";
-    protected static final String ENDED_MARKER = "ended";
-
     @Schema(
         title = "The namespace where the operation will be done",
         description = "The Kubernetes namespace in which to execute the operation. Defaults to 'default' if not specified."
@@ -156,7 +156,7 @@ public abstract class AbstractPod extends AbstractConnection {
             podResource,
             logger,
             PodService.tempDir(runContext),
-            "/kestra/working-dir",
+            WORKING_DIR,
             inputFiles.stream().map(Path::of).toList()
         );
     }
@@ -168,7 +168,7 @@ public abstract class AbstractPod extends AbstractConnection {
             "downloadOutputFiles",
             () -> podResource
                 .inContainer(SIDECAR_FILES_CONTAINER_NAME)
-                .dir("/kestra/working-dir/")
+                .dir(WORKING_DIR + "/")
                 .copy(PodService.tempDir(runContext)),
             retryMaxDuration
         );
@@ -340,7 +340,7 @@ public abstract class AbstractPod extends AbstractConnection {
      */
     protected void handleFiles(RunContext runContext, PodSpec spec) throws IllegalVariableEvaluationException {
         VolumeMount volumeMount = new VolumeMountBuilder()
-            .withMountPath("/kestra")
+            .withMountPath(FILES_MOUNT_PATH)
             .withName(FILES_VOLUME_NAME)
             .build();
 
@@ -491,25 +491,11 @@ public abstract class AbstractPod extends AbstractConnection {
     }
 
     private Container filesContainer(RunContext runContext, VolumeMount volumeMount, boolean finished) throws IllegalVariableEvaluationException {
-        String status = finished ? ENDED_MARKER : READY_MARKER;
-
         ContainerBuilder containerBuilder = new ContainerBuilder()
             .withName(finished ? SIDECAR_FILES_CONTAINER_NAME : INIT_FILES_CONTAINER_NAME)
             .withImage(fileSidecar != null ? runContext.render(fileSidecar.getImage()).as(String.class).orElse("busybox") : "busybox")
             .withResources(fileSidecar != null ? PodService.mapSidecarResources(runContext, fileSidecar) : null)
-            .withCommand(
-                Arrays.asList(
-                    "sh",
-                    "-c",
-                    "echo 'waiting to be " + status + "!'\n" +
-                        "while [ ! -f /kestra/" + status + " ]\n" +
-                        "do\n" +
-                        "  sleep 0.5\n" +
-                        (finished ? "" : "echo '* still waiting!'\n") +
-                        "done\n" +
-                        "echo '" + status + " successfully'\n"
-                )
-            );
+            .withCommand(waitForMarkerCommand(finished ? ENDED_MARKER : READY_MARKER));
 
         if (!finished) {
             containerBuilder.withVolumeMounts(Collections.singletonList(volumeMount));
@@ -537,7 +523,7 @@ public abstract class AbstractPod extends AbstractConnection {
                     "sh",
                     "-c",
                     "echo 'Creating working directory'\n" +
-                        "mkdir -p /kestra/working-dir\n"
+                        "mkdir -p " + WORKING_DIR + "\n"
                 )
             )
             .withVolumeMounts(Collections.singletonList(volumeMount))
