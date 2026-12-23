@@ -19,7 +19,9 @@ Single-module plugin. Source packages under `io.kestra.plugin`:
 
 - `kubernetes`
 
-Shared code (Connection, OAuthTokenProvider, SideCar, ClientService, PodService, PodLogService, InstanceService, LoggingOutputStream, watchers) lives in the `io.kestra.plugin:plugin-kubernetes-lib` dependency under `io.kestra.plugin.kubernetes.shared.*`. It is shared with `plugin-ee-kubernetes`. Fixes to that code go to https://github.com/kestra-io/plugin-kubernetes-lib, not here.
+Shared code (Connection, OAuthTokenProvider, SideCar, ClientService, PodService, PodLogService, LogCheckpoint, InstanceService, LoggingOutputStream, watchers) lives in the `io.kestra.plugin:plugin-kubernetes-lib` dependency under `io.kestra.plugin.kubernetes.shared.*`. It is shared with `plugin-ee-kubernetes`. Fixes to that code go to https://github.com/kestra-io/plugin-kubernetes-lib, not here.
+
+To resume without repeating logs, `PodCreate` records the last log timestamp on its pod (`LogCheckpoint`, annotation `kestra.io/last-log-timestamp`, saved every 30s and on worker `stop()`).
 
 ### Key Plugin Classes
 

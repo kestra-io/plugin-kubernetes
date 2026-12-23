@@ -1,9 +1,12 @@
 package io.kestra.plugin.kubernetes.core;
 
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -39,8 +42,10 @@ import io.kestra.core.utils.IdUtils;
 import io.kestra.core.utils.TestsUtils;
 import io.kestra.plugin.kubernetes.TestUtils;
 import io.kestra.plugin.kubernetes.shared.models.SideCar;
+import io.kestra.plugin.kubernetes.shared.services.LogCheckpoint;
 import io.kestra.plugin.kubernetes.shared.services.PodService;
 
+import io.fabric8.kubernetes.api.model.ContainerBuilder;
 import io.fabric8.kubernetes.api.model.ObjectMeta;
 import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.api.model.PodBuilder;
@@ -841,7 +846,220 @@ class PodCreateTest {
         );
     }
 
+    @Test
+    void resumeAfterRecordedPositionLogsOnlyNewLinesAndKeepsAllOutputs() throws Exception {
+        resumeFromRecordedPosition("main");
+    }
+
+    @Test
+    void resumeAfterRecordedPositionWithTwoContainers() throws Exception {
+        // "quiet" stops logging before the position recorded from "main"
+        resumeFromRecordedPosition("quiet", "main");
+    }
+
+    private void resumeFromRecordedPosition(String... containers) throws Exception {
+        var task = resumeTask(true, true);
+        var taskRun = TestsUtils.mockTaskRun(TestsUtils.mockExecution(TestsUtils.mockFlow(), Map.of()), task);
+        var runContext = resubmitContext(task, taskRun);
+        var name = "position-" + IdUtils.create().toLowerCase();
+
+        try (var client = PodService.client(runContext, null)) {
+            var scripts = new LinkedHashMap<String, String>();
+            for (var i = 0; i < containers.length; i++) {
+                var container = containers[i];
+                // Each container writes later than the previous one, so the last one holds the position
+                var before = "sleep " + i * 2 + "; echo \"old " + container + "\"; echo '::{\"outputs\":{\"old_" + container + "\":\"1\"}}::'; ";
+                var isQuiet = containers.length > 1 && i == 0;
+                var after = isQuiet ? "until [ -f /tmp/go ]; do sleep 0.2; done" : "until [ -f /tmp/go ]; do sleep 0.2; done; echo \"new " + container + "\"; echo '::{\"outputs\":{\"new_" + container + "\":\"2\"}}::'";
+                scripts.put(container, before + after);
+            }
+            plantPod(client, name, taskRun.getId(), "0", scripts);
+            awaitPhase(client, name, "Running");
+
+            var last = containers[containers.length - 1];
+            Await.until(() -> containerLog(client, name, last).contains("old_" + last), Duration.ofMillis(200), Duration.ofMinutes(1));
+            var position = containerLog(client, name, last).strip().lines()
+                .map(line -> line.substring(0, line.indexOf(' ')))
+                .reduce((first, second) -> second)
+                .orElseThrow();
+            annotate(client, name, position);
+
+            List<LogEntry> logs = new CopyOnWriteArrayList<>();
+            TestsUtils.receive(workerTaskLogQueue, l -> logs.add(l.getLeft()));
+            var executor = Executors.newSingleThreadExecutor();
+            try {
+                var output = executor.submit(() -> task.run(runContext));
+                awaitLogContains(logs, "Pod '" + name + "' is resumed");
+                allowToEnd(client, name, last);
+                if (containers.length > 1) {
+                    awaitLogContains(logs, "new " + last);
+                    allowToEnd(client, name, containers[0]);
+                }
+
+                var vars = output.get(3, TimeUnit.MINUTES).getVars();
+
+                awaitLogContains(logs, "new " + last);
+                assertLogExactlyOnce(logs, "new " + last);
+                for (var container : containers) {
+                    assertThat(logs.stream().filter(l -> ("old " + container).equals(l.getMessage())).count(), is(0L));
+                    assertThat(vars, hasEntry("old_" + container, "1"));
+                }
+                assertThat(vars, hasEntry("new_" + last, "2"));
+            } finally {
+                executor.shutdownNow();
+            }
+        } finally {
+            deleteLeftoverPods(runContext, "kestra.io/taskrun-id=" + taskRun.getId());
+        }
+    }
+
+    @Test
+    void resumeWithoutAPositionReadsTheWholeLog() throws Exception {
+        resumeAndExpectTheWholeLog(null);
+    }
+
+    @Test
+    void resumeWithAnInvalidPositionReadsTheWholeLog() throws Exception {
+        resumeAndExpectTheWholeLog("not-a-timestamp");
+    }
+
+    private void resumeAndExpectTheWholeLog(String position) throws Exception {
+        var task = resumeTask(true, true);
+        var taskRun = TestsUtils.mockTaskRun(TestsUtils.mockExecution(TestsUtils.mockFlow(), Map.of()), task);
+        var runContext = resubmitContext(task, taskRun);
+        var name = "whole-log-" + IdUtils.create().toLowerCase();
+
+        try (var client = PodService.client(runContext, null)) {
+            plantPod(client, name, taskRun.getId(), "0", "echo \"old line\"; sleep 10; echo \"new line\"");
+            awaitPhase(client, name, "Running");
+            if (position != null) {
+                annotate(client, name, position);
+            }
+
+            List<LogEntry> logs = new CopyOnWriteArrayList<>();
+            TestsUtils.receive(workerTaskLogQueue, l -> logs.add(l.getLeft()));
+            task.run(runContext);
+
+            awaitLogContains(logs, "new line");
+            assertLogExactlyOnce(logs, "old line");
+            assertLogExactlyOnce(logs, "new line");
+        } finally {
+            deleteLeftoverPods(runContext, "kestra.io/taskrun-id=" + taskRun.getId());
+        }
+    }
+
+    @Test
+    void stopRecordsTheLogPositionAtOnce() throws Exception {
+        var task = resumeTask(true, true);
+        var taskRun = TestsUtils.mockTaskRun(TestsUtils.mockExecution(TestsUtils.mockFlow(), Map.of()), task);
+        var runContext = resubmitContext(task, taskRun);
+        var name = "stopped-" + IdUtils.create().toLowerCase();
+
+        // harmless before the run
+        task.stop();
+
+        try (var client = PodService.client(runContext, null)) {
+            plantPod(client, name, taskRun.getId(), "0", "echo \"a line\"; until [ -f /tmp/go ]; do sleep 0.2; done");
+            awaitPhase(client, name, "Running");
+
+            List<LogEntry> logs = new CopyOnWriteArrayList<>();
+            TestsUtils.receive(workerTaskLogQueue, l -> logs.add(l.getLeft()));
+            var executor = Executors.newSingleThreadExecutor();
+            try {
+                var output = executor.submit(() -> task.run(runContext));
+                awaitLogContains(logs, "a line");
+                assertThat(position(client, name), nullValue());
+
+                task.stop();
+
+                // well under the 30s interval of the periodic save
+                Await.until(() -> position(client, name) != null, Duration.ofMillis(100), Duration.ofSeconds(10));
+                Instant.parse(position(client, name));
+
+                allowToEnd(client, name, "unittest");
+                output.get(3, TimeUnit.MINUTES);
+            } finally {
+                executor.shutdownNow();
+            }
+
+            // harmless after the run
+            task.stop();
+        } finally {
+            deleteLeftoverPods(runContext, "kestra.io/taskrun-id=" + taskRun.getId());
+        }
+    }
+
+    @Test
+    void keptPodHoldsTheFinalLogPosition() throws Exception {
+        runAndKeepThePod(true);
+    }
+
+    @Test
+    void keptPodHoldsNoLogPositionWithoutResume() throws Exception {
+        runAndKeepThePod(false);
+    }
+
+    private void runAndKeepThePod(boolean resume) throws Exception {
+        var task = resumeTask(resume, false);
+        var taskRun = TestsUtils.mockTaskRun(TestsUtils.mockExecution(TestsUtils.mockFlow(), Map.of()), task);
+        var runContext = resubmitContext(task, taskRun);
+
+        try (var client = PodService.client(runContext, null)) {
+            var name = task.run(runContext).getMetadata().getName();
+
+            assertThat(position(client, name), resume ? notNullValue() : nullValue());
+        } finally {
+            deleteLeftoverPods(runContext, "kestra.io/taskrun-id=" + taskRun.getId());
+        }
+    }
+
+    private PodCreate resumeTask(boolean resume, boolean delete) throws Exception {
+        return PodCreate.builder()
+            .id(PodCreate.class.getSimpleName() + IdUtils.create())
+            .type(PodCreate.class.getName())
+            .namespace(Property.ofValue("default"))
+            .waitForLogInterval(Property.ofValue(Duration.ofSeconds(1)))
+            .resume(Property.ofValue(resume))
+            .delete(Property.ofValue(delete))
+            .spec(
+                TestUtils.convert(
+                    ObjectMeta.class,
+                    "containers:",
+                    "- name: unittest",
+                    "  image: debian:stable-slim",
+                    "  command: ['bash', '-c', 'echo \"created line\"']",
+                    "restartPolicy: Never"
+                )
+            )
+            .build();
+    }
+
+    private static void allowToEnd(KubernetesClient client, String pod, String container) throws Exception {
+        try (var exec = client.pods().inNamespace("default").withName(pod).inContainer(container).writingOutput(new ByteArrayOutputStream()).exec("touch", "/tmp/go")) {
+            exec.exitCode().get(30, TimeUnit.SECONDS);
+        }
+    }
+
+    private static String containerLog(KubernetesClient client, String pod, String container) {
+        return client.pods().inNamespace("default").withName(pod).inContainer(container).usingTimestamps().getLog();
+    }
+
+    private static String position(KubernetesClient client, String name) {
+        var annotations = client.pods().inNamespace("default").withName(name).get().getMetadata().getAnnotations();
+        return annotations == null ? null : annotations.get(LogCheckpoint.ANNOTATION);
+    }
+
+    private static void annotate(KubernetesClient client, String name, String position) {
+        client.pods().inNamespace("default").withName(name).edit(
+            pod -> new PodBuilder(pod).editMetadata().addToAnnotations(LogCheckpoint.ANNOTATION, position).endMetadata().build()
+        );
+    }
+
     private void plantPod(KubernetesClient client, String name, String taskrunId, String attempt, String script) {
+        plantPod(client, name, taskrunId, attempt, Map.of("unittest", script));
+    }
+
+    private void plantPod(KubernetesClient client, String name, String taskrunId, String attempt, Map<String, String> scripts) {
         var pod = new PodBuilder()
             .withNewMetadata()
             .withName(name)
@@ -850,11 +1068,11 @@ class PodCreateTest {
             .addToLabels("kestra.io/taskrun-attempt", attempt)
             .endMetadata()
             .withNewSpec()
-            .addNewContainer()
-            .withName("unittest")
-            .withImage("debian:stable-slim")
-            .withCommand("bash", "-c", script)
-            .endContainer()
+            .withContainers(
+                scripts.entrySet().stream()
+                    .map(e -> new ContainerBuilder().withName(e.getKey()).withImage("debian:stable-slim").withCommand("bash", "-c", e.getValue()).build())
+                    .toList()
+            )
             .withRestartPolicy("Never")
             .endSpec()
             .build();
