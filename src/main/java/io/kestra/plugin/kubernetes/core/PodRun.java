@@ -32,6 +32,8 @@ import io.fabric8.kubernetes.client.Watch;
 import io.fabric8.kubernetes.client.dsl.PodResource;
 import lombok.Builder;
 
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.INIT_FILES_CONTAINER_NAME;
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.SIDECAR_FILES_CONTAINER_NAME;
 import static io.kestra.plugin.kubernetes.shared.services.PodService.waitForCompletion;
 
 /**
@@ -69,8 +71,6 @@ final class PodRun {
     private final Property<Duration> waitRunning;
     private final Property<Duration> waitForLogInterval;
     private final Property<Boolean> delete;
-    private final String sidecarContainerName;
-    private final String endedMarker;
     private final ListOptionsProvider listOptions;
     private final InputUploader inputUploader;
     private final OutputDownloader outputDownloader;
@@ -85,8 +85,6 @@ final class PodRun {
         Property<Duration> waitRunning,
         Property<Duration> waitForLogInterval,
         Property<Boolean> delete,
-        String sidecarContainerName,
-        String endedMarker,
         ListOptionsProvider listOptions,
         InputUploader inputUploader,
         OutputDownloader outputDownloader) {
@@ -99,21 +97,19 @@ final class PodRun {
         this.waitRunning = waitRunning;
         this.waitForLogInterval = waitForLogInterval;
         this.delete = delete;
-        this.sidecarContainerName = sidecarContainerName;
-        this.endedMarker = endedMarker;
         this.listOptions = listOptions;
         this.inputUploader = inputUploader;
         this.outputDownloader = outputDownloader;
     }
 
-    PodCreate.Output run(Pod initialPod, Map<String, Object> additionalVars, Map<String, String> validatedInputFiles, String initContainerName, Duration rWaitUntilRunning)
+    PodCreate.Output run(Pod initialPod, Map<String, Object> additionalVars, Map<String, String> validatedInputFiles, Duration rWaitUntilRunning)
         throws Exception {
         // The phases reassign the pod; cleanup must see the latest reference
         var currentPod = new AtomicReference<>(initialPod);
 
         try (Watch ignored = PodService.podRef(client, initialPod).watch(listOptions.get(), new PodWatcher(logger))) {
             try {
-                return runPhases(currentPod, additionalVars, validatedInputFiles, initContainerName, rWaitUntilRunning);
+                return runPhases(currentPod, additionalVars, validatedInputFiles, rWaitUntilRunning);
             } finally {
                 cleanup(currentPod.get());
             }
@@ -128,9 +124,8 @@ final class PodRun {
         AtomicReference<Pod> currentPod,
         Map<String, Object> additionalVars,
         Map<String, String> validatedInputFiles,
-        String initContainerName,
         Duration rWaitUntilRunning) throws Exception {
-        currentPod.set(awaitReadyAndUpload(currentPod.get(), validatedInputFiles, initContainerName, rWaitUntilRunning));
+        currentPod.set(awaitReadyAndUpload(currentPod.get(), validatedInputFiles, rWaitUntilRunning));
 
         // Set up log consumer for output parsing (used by both watch and fetchFinalLogs)
         AbstractLogConsumer logConsumer = new DefaultLogConsumer(runContext);
@@ -147,7 +142,7 @@ final class PodRun {
 
         var rWaitForLogInterval = runContext.render(this.waitForLogInterval).as(Duration.class).orElse(PodCreate.DEFAULT_WAIT_FOR_LOG_INTERVAL);
         var failure = PodCompletion.handleEnd(
-            ended, runContext, this.outputFiles != null, client, podLogService, logConsumer, rWaitForLogInterval, sidecarContainerName
+            ended, runContext, this.outputFiles != null, client, podLogService, logConsumer, rWaitForLogInterval
         );
 
         Map<String, URI> capturedOutputFiles = collectOutputFiles(pod, additionalVars, failure != null);
@@ -163,7 +158,7 @@ final class PodRun {
 
     // Skips init-container setup and waitForPodReady for pods already running or completed (e.g. on resume).
     // Snapshot phase from the list call - fast-path GET in waitForContainersStartedOrCompleted is authoritative.
-    private Pod awaitReadyAndUpload(Pod pod, Map<String, String> validatedInputFiles, String initContainerName, Duration rWaitUntilRunning)
+    private Pod awaitReadyAndUpload(Pod pod, Map<String, String> validatedInputFiles, Duration rWaitUntilRunning)
         throws Exception {
         var podPhase = Optional.ofNullable(pod.getStatus()).map(PodStatus::getPhase).orElse(null);
         if (PodService.PodPhase.RUNNING.value().equals(podPhase) || PodService.isCompletedPhase(podPhase)) {
@@ -172,7 +167,7 @@ final class PodRun {
 
         // Files already validated and created before pod creation: wait for init container and upload them
         if (validatedInputFiles != null) {
-            pod = PodService.waitForInitContainerRunning(client, pod, initContainerName, rWaitUntilRunning);
+            pod = PodService.waitForInitContainerRunning(client, pod, INIT_FILES_CONTAINER_NAME, rWaitUntilRunning);
             inputUploader.upload(runContext, PodService.podRef(client, pod), logger, validatedInputFiles.keySet());
         }
 
@@ -205,7 +200,7 @@ final class PodRun {
         var rWaitRunning = runContext.render(this.waitRunning).as(Duration.class).orElseThrow();
 
         if (this.outputFiles != null) {
-            return PodService.waitForCompletionExcept(client, logger, pod, rWaitRunning, sidecarContainerName);
+            return PodService.waitForCompletionExcept(client, logger, pod, rWaitRunning, SIDECAR_FILES_CONTAINER_NAME);
         }
         return waitForCompletion(client, logger, pod, rWaitRunning);
     }
@@ -235,7 +230,8 @@ final class PodRun {
     }
 
     private void cleanup(Pod pod) throws IllegalVariableEvaluationException {
-        PodCompletion.signalSidecar(runContext, client, pod, logger, sidecarContainerName, endedMarker);
+        // Lets the output sidecar exit gracefully before the pod is deleted; never throws
+        PodService.signalSidecarEnded(runContext, client, pod, logger);
 
         // Delete the pod if not already killed externally (kill() deletes the pod itself)
         if (!killed.get()) {

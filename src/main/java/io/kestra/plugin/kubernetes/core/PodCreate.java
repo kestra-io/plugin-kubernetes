@@ -39,6 +39,10 @@ import lombok.*;
 import lombok.experimental.SuperBuilder;
 import lombok.extern.slf4j.Slf4j;
 
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.INIT_FILES_CONTAINER_NAME;
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.SIDECAR_FILES_CONTAINER_NAME;
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.WORKING_DIR;
+
 /**
  * Creates and manages a Kubernetes pod, handling its complete lifecycle from creation to cleanup.
  *
@@ -301,8 +305,6 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
     @PluginProperty(group = "execution")
     private Property<Duration> waitForLogInterval = Property.ofValue(DEFAULT_WAIT_FOR_LOG_INTERVAL);
 
-    // Constants for file paths and working directory
-    private static final String KESTRA_WORKING_DIR = "/kestra/working-dir";
     private static final String WORKING_DIR_VAR = "workingDir";
     private static final String OUTPUT_FILES_VAR = "outputFiles";
 
@@ -360,13 +362,11 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
                     .waitRunning(this.waitRunning)
                     .waitForLogInterval(this.waitForLogInterval)
                     .delete(this.delete)
-                    .sidecarContainerName(SIDECAR_FILES_CONTAINER_NAME)
-                    .endedMarker(ENDED_MARKER)
                     .listOptions(() -> listOptions(runContext))
                     .inputUploader(this::uploadInputFiles)
                     .outputDownloader(this::downloadOutputFiles)
                     .build()
-                    .run(pod, additionalVars, validatedInputFiles, INIT_FILES_CONTAINER_NAME, rWaitUntilRunning);
+                    .run(pod, additionalVars, validatedInputFiles, rWaitUntilRunning);
             }
         } finally {
             killed.set(false);
@@ -378,11 +378,11 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
 
     private Map<String, Object> buildAdditionalVars(RunContext runContext) throws IllegalVariableEvaluationException {
         Map<String, Object> additionalVars = new HashMap<>();
-        additionalVars.put(WORKING_DIR_VAR, KESTRA_WORKING_DIR);
+        additionalVars.put(WORKING_DIR_VAR, WORKING_DIR);
         var outputFilesList = runContext.render(this.outputFiles).asList(String.class);
         if (!outputFilesList.isEmpty()) {
             Map<String, Object> outputFileVariables = new HashMap<>();
-            outputFilesList.forEach(file -> outputFileVariables.put(file, KESTRA_WORKING_DIR + "/" + file));
+            outputFilesList.forEach(file -> outputFileVariables.put(file, WORKING_DIR + "/" + file));
             additionalVars.put(OUTPUT_FILES_VAR, outputFileVariables);
         }
         return additionalVars;

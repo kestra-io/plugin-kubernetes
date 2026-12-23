@@ -14,6 +14,7 @@ import org.slf4j.Logger;
 
 import io.kestra.core.runners.RunContext;
 import io.kestra.core.runners.RunContextFactory;
+import io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol;
 import io.kestra.plugin.kubernetes.shared.services.PodService;
 
 import io.fabric8.kubernetes.api.model.ContainerStateBuilder;
@@ -121,7 +122,7 @@ class AbstractPodTest {
         Mockito.when(container.withReadyWaitTimeout(0)).thenReturn(container);
 
         ContainerStatus initFilesStatus = new ContainerStatusBuilder()
-            .withName(AbstractPod.INIT_FILES_CONTAINER_NAME)
+            .withName(FileTransferProtocol.INIT_FILES_CONTAINER_NAME)
             .withState(new ContainerStateBuilder()
                 .withTerminated(new ContainerStateTerminatedBuilder().withExitCode(0).build())
                 .build())
@@ -158,7 +159,7 @@ class AbstractPodTest {
         Mockito.when(container.withReadyWaitTimeout(0)).thenReturn(container);
 
         ContainerStatus initFilesStatus = new ContainerStatusBuilder()
-            .withName(AbstractPod.INIT_FILES_CONTAINER_NAME)
+            .withName(FileTransferProtocol.INIT_FILES_CONTAINER_NAME)
             .withState(new ContainerStateBuilder()
                 .withTerminated(new ContainerStateTerminatedBuilder().withExitCode(1).build())
                 .build())
