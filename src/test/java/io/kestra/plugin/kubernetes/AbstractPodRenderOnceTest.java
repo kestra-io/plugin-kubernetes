@@ -21,6 +21,7 @@ import io.fabric8.kubernetes.api.model.Container;
 import io.fabric8.kubernetes.api.model.ContainerBuilder;
 import io.fabric8.kubernetes.api.model.PodSpec;
 import io.fabric8.kubernetes.api.model.PodSpecBuilder;
+import io.fabric8.kubernetes.api.model.Quantity;
 import io.micronaut.test.extensions.junit5.annotation.MicronautTest;
 import jakarta.inject.Inject;
 
@@ -37,7 +38,8 @@ class AbstractPodRenderOnceTest {
         {
           "env": [{"name": "DATA", "value": "{{ inputs.data }}"}],
           "securityContext": {"seLinuxOptions": {"role": "{{ inputs.data }}"}},
-          "volumeMounts": [{"name": "tmp", "mountPath": "/{{ inputs.data }}"}]
+          "volumeMounts": [{"name": "tmp", "mountPath": "/{{ inputs.data }}"}],
+          "resources": {"requests": {"cpu": "{{ inputs.data }}"}, "limits": {"memory": "{{ inputs.data }}"}}
         }
         """;
 
@@ -60,7 +62,8 @@ class AbstractPodRenderOnceTest {
         var defaults = Map.<String, Object> of(
             "env", List.of(Map.of("name", "DATA", "value", DATA)),
             "securityContext", Map.of("seLinuxOptions", Map.of("role", DATA)),
-            "volumeMounts", List.of(Map.of("name", "tmp", "mountPath", "/" + DATA))
+            "volumeMounts", List.of(Map.of("name", "tmp", "mountPath", "/" + DATA)),
+            "resources", Map.of("requests", Map.of("cpu", DATA), "limits", Map.of("memory", DATA))
         );
 
         var spec = applyDefaults(task, runContext(task, Map.of("defaults", defaults)));
@@ -81,12 +84,13 @@ class AbstractPodRenderOnceTest {
 
     @Test
     void alreadyRenderedContainerValuesAreKeptWhenMergingDefaults() throws Exception {
-        var task = task().containerDefaultSpec(Property.ofExpression("{\"securityContext\": {\"runAsUser\": 1000}}")).build();
+        var task = task().containerDefaultSpec(Property.ofExpression("{\"securityContext\": {\"runAsUser\": 1000}, \"resources\": {\"limits\": {\"cpu\": \"1\"}}}")).build();
         var spec = new PodSpecBuilder()
             .withContainers(
                 new ContainerBuilder()
                     .withName("main")
                     .withNewSecurityContext().withNewSeLinuxOptions().withRole(DATA).endSeLinuxOptions().endSecurityContext()
+                    .withNewResources().addToRequests("cpu", new Quantity(DATA)).endResources()
                     .build()
             )
             .build();
@@ -96,6 +100,9 @@ class AbstractPodRenderOnceTest {
         var securityContext = spec.getContainers().getFirst().getSecurityContext();
         assertThat(securityContext.getSeLinuxOptions().getRole(), is(DATA));
         assertThat(securityContext.getRunAsUser(), is(1000L));
+        var resources = spec.getContainers().getFirst().getResources();
+        assertThat(resources.getRequests().get("cpu").toString(), is(DATA));
+        assertThat(resources.getLimits().get("cpu").toString(), is("1"));
     }
 
     @Test
@@ -108,6 +115,24 @@ class AbstractPodRenderOnceTest {
         var outputs = AbstractPod.outputFiles(runContext, List.of("report{# x #}.txt"), Map.of(file, Path.of("report.txt")));
 
         assertThat(outputs, is(anEmptyMap()));
+    }
+
+    @Test
+    void renderFunctionEvaluatesExpressionsNestedInAMapOrAList() throws Exception {
+        var task = task()
+            .containerDefaultSpec(Property.ofExpression("{{ render(inputs.defaults) }}"))
+            .outputFiles(Property.ofExpression("{{ render(inputs.patterns) }}"))
+            .build();
+        var runContext = runContext(task, Map.of(
+            "name", "report",
+            "defaults", Map.of("env", List.of(Map.of("name", "DATA", "value", "{{ inputs.name }}"))),
+            "patterns", List.of("{{ inputs.name }}.txt")
+        ));
+
+        var spec = applyDefaults(task, runContext);
+
+        assertThat(spec.getContainers().getFirst().getEnv().getFirst().getValue(), is("report"));
+        assertThat(runContext.render(task.getOutputFiles()).asList(String.class), is(List.of("report.txt")));
     }
 
     private static PodCreate.PodCreateBuilder<?, ?> task() {
@@ -144,5 +169,7 @@ class AbstractPodRenderOnceTest {
         assertThat(container.getEnv().getFirst().getValue(), is(DATA));
         assertThat(container.getSecurityContext().getSeLinuxOptions().getRole(), is(DATA));
         assertThat(container.getVolumeMounts().getFirst().getMountPath(), is("/" + DATA));
+        assertThat(container.getResources().getRequests().get("cpu").toString(), is(DATA));
+        assertThat(container.getResources().getLimits().get("memory").toString(), is(DATA));
     }
 }
