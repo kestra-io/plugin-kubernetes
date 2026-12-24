@@ -16,6 +16,7 @@ import io.kestra.core.exceptions.IllegalVariableEvaluationException;
 import io.kestra.core.models.annotations.PluginProperty;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.runners.RunContext;
+import io.kestra.core.serializers.JacksonMapper;
 import io.kestra.core.utils.IdUtils;
 import io.kestra.plugin.kubernetes.shared.models.SideCar;
 import io.kestra.plugin.kubernetes.shared.services.InstanceService;
@@ -221,7 +222,7 @@ public abstract class AbstractPod extends AbstractConnection {
         spec.getContainers().forEach(container ->
         {
             try {
-                mergeContainerDefaults(runContext, container, defaultSpecMap);
+                mergeContainerDefaults(container, defaultSpecMap);
             } catch (Exception e) {
                 throw new RuntimeException("Failed to apply container default spec: " + e.getMessage(), e);
             }
@@ -232,12 +233,18 @@ public abstract class AbstractPod extends AbstractConnection {
             spec.getInitContainers().forEach(container ->
             {
                 try {
-                    mergeContainerDefaults(runContext, container, defaultSpecMap);
+                    mergeContainerDefaults(container, defaultSpecMap);
                 } catch (Exception e) {
                     throw new RuntimeException("Failed to apply container default spec to init container: " + e.getMessage(), e);
                 }
             });
         }
+    }
+
+    // Not InstanceService.fromMap: the values are already rendered
+    private static <T> T fromRendered(Class<T> cls, Map<String, Object> map) throws IOException {
+        var mapper = JacksonMapper.ofYaml();
+        return mapper.readValue(mapper.writeValueAsString(map), cls);
     }
 
     /**
@@ -247,16 +254,16 @@ public abstract class AbstractPod extends AbstractConnection {
      * For objects (securityContext, resources), deep merge is performed.
      */
     @SuppressWarnings("unchecked")
-    private void mergeContainerDefaults(RunContext runContext, Container container, Map<String, Object> defaultSpecMap) throws Exception {
+    private void mergeContainerDefaults(Container container, Map<String, Object> defaultSpecMap) throws Exception {
         // Handle securityContext - deep merge
         if (defaultSpecMap.containsKey("securityContext")) {
             Map<String, Object> defaultSecurityContext = (Map<String, Object>) defaultSpecMap.get("securityContext");
             if (container.getSecurityContext() == null) {
-                container.setSecurityContext(InstanceService.fromMap(SecurityContext.class, runContext, Map.of(), defaultSecurityContext));
+                container.setSecurityContext(fromRendered(SecurityContext.class, defaultSecurityContext));
             } else {
                 // Deep merge: container values take precedence
                 Map<String, Object> mergedSecurityContext = InstanceService.deepMerge(defaultSecurityContext, InstanceService.containerToMap(container.getSecurityContext()));
-                container.setSecurityContext(InstanceService.fromMap(SecurityContext.class, runContext, Map.of(), mergedSecurityContext));
+                container.setSecurityContext(fromRendered(SecurityContext.class, mergedSecurityContext));
             }
         }
 
@@ -267,7 +274,7 @@ public abstract class AbstractPod extends AbstractConnection {
                 .map(vm ->
                 {
                     try {
-                        return InstanceService.fromMap(VolumeMount.class, runContext, Map.of(), vm);
+                        return fromRendered(VolumeMount.class, vm);
                     } catch (Exception e) {
                         throw new RuntimeException("Failed to parse default volumeMount: " + e.getMessage(), e);
                     }
@@ -288,10 +295,10 @@ public abstract class AbstractPod extends AbstractConnection {
         if (defaultSpecMap.containsKey("resources")) {
             Map<String, Object> defaultResources = (Map<String, Object>) defaultSpecMap.get("resources");
             if (container.getResources() == null) {
-                container.setResources(InstanceService.fromMap(ResourceRequirements.class, runContext, Map.of(), defaultResources));
+                container.setResources(fromRendered(ResourceRequirements.class, defaultResources));
             } else {
                 Map<String, Object> mergedResources = InstanceService.deepMerge(defaultResources, InstanceService.containerToMap(container.getResources()));
-                container.setResources(InstanceService.fromMap(ResourceRequirements.class, runContext, Map.of(), mergedResources));
+                container.setResources(fromRendered(ResourceRequirements.class, mergedResources));
             }
         }
 
@@ -302,7 +309,7 @@ public abstract class AbstractPod extends AbstractConnection {
                 .map(ev ->
                 {
                     try {
-                        return InstanceService.fromMap(EnvVar.class, runContext, Map.of(), ev);
+                        return fromRendered(EnvVar.class, ev);
                     } catch (Exception e) {
                         throw new RuntimeException("Failed to parse default env var: " + e.getMessage(), e);
                     }
@@ -435,7 +442,7 @@ public abstract class AbstractPod extends AbstractConnection {
         // Apply security context
         if (defaultSpecMap.containsKey("securityContext")) {
             Map<String, Object> securityContextMap = (Map<String, Object>) defaultSpecMap.get("securityContext");
-            container.setSecurityContext(InstanceService.fromMap(SecurityContext.class, runContext, Map.of(), securityContextMap));
+            container.setSecurityContext(fromRendered(SecurityContext.class, securityContextMap));
         }
 
         // Apply volume mounts - prepend to existing
@@ -445,7 +452,7 @@ public abstract class AbstractPod extends AbstractConnection {
                 .map(vm ->
                 {
                     try {
-                        return InstanceService.fromMap(VolumeMount.class, runContext, Map.of(), vm);
+                        return fromRendered(VolumeMount.class, vm);
                     } catch (Exception e) {
                         throw new RuntimeException("Failed to parse default volumeMount for sidecar: " + e.getMessage(), e);
                     }
@@ -464,7 +471,7 @@ public abstract class AbstractPod extends AbstractConnection {
         // Apply resources
         if (defaultSpecMap.containsKey("resources")) {
             Map<String, Object> resourcesMap = (Map<String, Object>) defaultSpecMap.get("resources");
-            container.setResources(InstanceService.fromMap(ResourceRequirements.class, runContext, Map.of(), resourcesMap));
+            container.setResources(fromRendered(ResourceRequirements.class, resourcesMap));
         }
 
         // Apply env vars - merge with container-specific values winning on name collision
@@ -474,7 +481,7 @@ public abstract class AbstractPod extends AbstractConnection {
                 .map(ev ->
                 {
                     try {
-                        return InstanceService.fromMap(EnvVar.class, runContext, Map.of(), ev);
+                        return fromRendered(EnvVar.class, ev);
                     } catch (Exception e) {
                         throw new RuntimeException("Failed to parse default env var for sidecar: " + e.getMessage(), e);
                     }
@@ -554,16 +561,15 @@ public abstract class AbstractPod extends AbstractConnection {
      * to restore original file names when storing files in Kestra, ensuring users see the correct
      * file names in task outputs.
      *
-     * @param runContext execution context for storage access and template rendering
-     * @param outputs list of glob patterns matching files to capture (supports wildcards like {@code *.txt})
+     * @param runContext execution context for storage access
+     * @param outputs already rendered list of glob patterns matching files to capture (supports wildcards like {@code *.txt})
      * @param pathMap mapping from sanitized (encoded) paths to original unsanitized relative paths
      * @return map of original file paths to their storage URIs in Kestra's internal storage
      * @throws Exception if file matching fails, storage upload fails, or pathMap is missing entries
      * @throws IllegalStateException if a file path has no corresponding entry in pathMap
      */
     public static Map<String, URI> outputFiles(RunContext runContext, List<String> outputs, Map<Path, Path> pathMap) throws Exception {
-        List<String> renderedOutputs = outputs != null ? runContext.render(outputs) : null;
-        List<Path> allFilesMatching = runContext.workingDir().findAllFilesMatching(renderedOutputs);
+        List<Path> allFilesMatching = runContext.workingDir().findAllFilesMatching(outputs);
         var outputFiles = allFilesMatching.stream()
             .map(throwFunction(path ->
             {

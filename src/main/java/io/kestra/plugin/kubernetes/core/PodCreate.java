@@ -376,7 +376,7 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
         }
     }
 
-    private Map<String, Object> buildAdditionalVars(RunContext runContext) throws IllegalVariableEvaluationException {
+    Map<String, Object> buildAdditionalVars(RunContext runContext) throws IllegalVariableEvaluationException {
         Map<String, Object> additionalVars = new HashMap<>();
         additionalVars.put(WORKING_DIR_VAR, WORKING_DIR);
         var outputFilesList = runContext.render(this.outputFiles).asList(String.class);
@@ -390,7 +390,7 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
 
     // Validate and prepare inputFiles BEFORE creating any Kubernetes resources
     // This provides fast failure with clear error messages instead of waiting for pod timeout
-    private Map<String, String> prepareInputFiles(RunContext runContext, Map<String, Object> additionalVars) throws Exception {
+    Map<String, String> prepareInputFiles(RunContext runContext, Map<String, Object> additionalVars) throws Exception {
         if (this.inputFiles == null) {
             return null;
         }
@@ -408,11 +408,11 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
         }
 
         // Pre-create files to validate accessibility before pod creation
-        PluginUtilsService.createInputFiles(
+        // Raw: the contents are already rendered
+        PluginUtilsService.createInputFilesRaw(
             runContext,
             PodService.tempDir(runContext),
-            validatedInputFiles,
-            additionalVars
+            validatedInputFiles
         );
         return validatedInputFiles;
     }
