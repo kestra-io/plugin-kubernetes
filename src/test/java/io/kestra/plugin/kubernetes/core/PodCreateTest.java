@@ -997,6 +997,51 @@ class PodCreateTest {
     }
 
     @Test
+    void workingDirWritableByNonRootMainContainer() throws Exception {
+        PodCreate task = PodCreate.builder()
+            .id(PodCreate.class.getSimpleName())
+            .type(PodCreate.class.getName())
+            .namespace(Property.ofValue("default"))
+            .outputFiles(Property.ofValue(List.of("out.txt")))
+            .waitForLogInterval(Property.ofValue(Duration.ofSeconds(1)))
+            .spec(
+                TestUtils.convert(
+                    ObjectMeta.class,
+                    "containers:",
+                    "- name: main",
+                    "  image: busybox",
+                    "  securityContext:",
+                    "    runAsUser: 1000",
+                    "    runAsGroup: 1000",
+                    "  command: [\"/bin/sh\"]",
+                    "  args:",
+                    "    - -c",
+                    "    - >-",
+                    "      echo 'written by non-root' > {{ workingDir }}/out.txt",
+                    "restartPolicy: Never"
+                )
+            )
+            .build();
+
+        RunContext runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+
+        Flow flow = TestsUtils.mockFlow();
+        Execution execution = TestsUtils.mockExecution(flow, Map.of());
+        runContext = runContextInitializer.forWorker(
+            (DefaultRunContext) runContext,
+            WorkerTask.builder().task(task).taskRun(TestsUtils.mockTaskRun(execution, task)).build()
+        );
+
+        PodCreate.Output run = task.run(runContext);
+
+        assertThat(run.getOutputFiles(), hasKey("out.txt"));
+
+        InputStream file = storageInterface.get(TenantService.MAIN_TENANT, null, run.getOutputFiles().get("out.txt"));
+        String content = CharStreams.toString(new InputStreamReader(file));
+        assertThat(content.trim(), is("written by non-root"));
+    }
+
+    @Test
     void sidecarResources() throws Exception {
         ObjectMapper mapper = new ObjectMapper(new YAMLFactory()).findAndRegisterModules();
         SideCar sidecar = mapper.readValue(
