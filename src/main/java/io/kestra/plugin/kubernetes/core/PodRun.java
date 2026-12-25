@@ -20,6 +20,7 @@ import io.kestra.core.models.tasks.RunnableTaskException;
 import io.kestra.core.models.tasks.runners.AbstractLogConsumer;
 import io.kestra.core.models.tasks.runners.DefaultLogConsumer;
 import io.kestra.core.runners.RunContext;
+import io.kestra.plugin.kubernetes.shared.services.LogCheckpoint;
 import io.kestra.plugin.kubernetes.shared.services.PodLogService;
 import io.kestra.plugin.kubernetes.shared.services.PodService;
 import io.kestra.plugin.kubernetes.shared.watchers.PodWatcher;
@@ -67,6 +68,10 @@ final class PodRun {
     private final KubernetesClient client;
     private final PodLogService podLogService;
     private final AtomicBoolean killed;
+    // Shared with PodCreate.stop(), empty unless the position is being recorded
+    private final AtomicReference<LogCheckpoint> logCheckpoint;
+    private final Property<Boolean> resume;
+    private final boolean isResumed;
     private final Property<List<String>> outputFiles;
     private final Property<Duration> waitRunning;
     private final Property<Duration> waitForLogInterval;
@@ -81,6 +86,9 @@ final class PodRun {
         KubernetesClient client,
         PodLogService podLogService,
         AtomicBoolean killed,
+        AtomicReference<LogCheckpoint> logCheckpoint,
+        Property<Boolean> resume,
+        boolean isResumed,
         Property<List<String>> outputFiles,
         Property<Duration> waitRunning,
         Property<Duration> waitForLogInterval,
@@ -93,6 +101,9 @@ final class PodRun {
         this.client = client;
         this.podLogService = podLogService;
         this.killed = killed;
+        this.logCheckpoint = logCheckpoint;
+        this.resume = resume;
+        this.isResumed = isResumed;
         this.outputFiles = outputFiles;
         this.waitRunning = waitRunning;
         this.waitForLogInterval = waitForLogInterval;
@@ -111,6 +122,8 @@ final class PodRun {
             try {
                 return runPhases(currentPod, additionalVars, validatedInputFiles, rWaitUntilRunning);
             } finally {
+                // The final save must happen before cleanup deletes the pod
+                closeLogCheckpoint();
                 cleanup(currentPod.get());
             }
         } catch (InterruptedException | InterruptedIOException e) {
@@ -130,6 +143,8 @@ final class PodRun {
         // Set up log consumer for output parsing (used by both watch and fetchFinalLogs)
         AbstractLogConsumer logConsumer = new DefaultLogConsumer(runContext);
         podLogService.setLogConsumer(logConsumer);
+        // Before failIfNotStarted, which may already fetch logs
+        recordLogPosition(currentPod.get());
 
         failIfNotStarted(currentPod.get(), logConsumer);
 
@@ -154,6 +169,25 @@ final class PodRun {
         }
 
         return builtOutput;
+    }
+
+    // On resume, skips what the previous attempt already logged, then keeps recording how far this one has read
+    private void recordLogPosition(Pod pod) throws IllegalVariableEvaluationException {
+        if (isResumed) {
+            LogCheckpoint.read(pod).ifPresent(floor -> podLogService.resumeAfter(client, pod, floor, runContext));
+        }
+        if (runContext.render(resume).as(Boolean.class).orElse(true)) {
+            // A deleted pod cannot be resumed, so the final save only matters when the pod is kept
+            var saveOnClose = !runContext.render(delete).as(Boolean.class).orElse(true);
+            logCheckpoint.set(new LogCheckpoint(client, pod, podLogService, logger, LogCheckpoint.INTERVAL, saveOnClose));
+        }
+    }
+
+    private void closeLogCheckpoint() {
+        var checkpoint = logCheckpoint.getAndSet(null);
+        if (checkpoint != null) {
+            checkpoint.close();
+        }
     }
 
     // Skips init-container setup and waitForPodReady for pods already running or completed (e.g. on resume).

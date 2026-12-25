@@ -27,6 +27,7 @@ import io.kestra.plugin.kubernetes.models.Metadata;
 import io.kestra.plugin.kubernetes.models.PodStatus;
 import io.kestra.plugin.kubernetes.shared.models.Connection;
 import io.kestra.plugin.kubernetes.shared.services.InstanceService;
+import io.kestra.plugin.kubernetes.shared.services.LogCheckpoint;
 import io.kestra.plugin.kubernetes.shared.services.PodLogService;
 import io.kestra.plugin.kubernetes.shared.services.PodService;
 
@@ -71,6 +72,7 @@ import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.W
  * {@code kestra.io/taskrun-id} label, whatever attempt created it. This allows recovery from
  * interrupted executions (including RESUBMITTED tasks after a worker crash) without restarting the pod.
  * Stale non-terminal pods from previous attempts are deleted, and a new pod is created when none is resumable.
+ * The position of the last log line read is recorded on the pod, so a resumed attempt does not log earlier lines again.
  *
  * <h2>Pod Lifecycle</h2>
  * <ol>
@@ -286,7 +288,7 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
 
     @Schema(
         title = "Resume an existing pod when possible",
-        description = "Default true. Reconnects to a pod labeled with the current taskrun ID, whatever attempt created it. A completed (Succeeded) pod is only resumed within the same attempt, so task retries re-run the workload. Stale pods from previous attempts are deleted. Still-active stale pods are removed even when `delete` is false, to protect quotas and concurrency limits."
+        description = "Default true. Reconnects to a pod labeled with the current taskrun ID, whatever attempt created it. A completed (Succeeded) pod is only resumed within the same attempt, so task retries re-run the workload. Stale pods from previous attempts are deleted. Still-active stale pods are removed even when `delete` is false, to protect quotas and concurrency limits. A resumed attempt continues logging after the last position recorded on the pod, which needs the `patch` permission on pods; without it, earlier log lines are repeated."
     )
     @NotNull
     @Builder.Default
@@ -319,6 +321,10 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
     private volatile String currentNamespace;
     @JsonIgnore
     private volatile Config currentConfig;
+    @JsonIgnore
+    @ToString.Exclude
+    @EqualsAndHashCode.Exclude
+    private final AtomicReference<LogCheckpoint> logCheckpoint = new AtomicReference<>();
 
     /**
      * Validates input files, finds or creates the pod, then delegates the lifecycle to {@link PodRun}.
@@ -350,7 +356,9 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
                 KubernetesClient client = PodService.client(currentConfig);
                 PodLogService podLogService = new PodLogService()
             ) {
-                Pod pod = findOrCreatePod(runContext, client, namespace, additionalVars, logger);
+                // Resumes a pod of the same taskrun when possible (issue #249)
+                Pod resumedPod = PodResumeSelector.findResumable(runContext, client, namespace, this.resume, this.delete, logger);
+                Pod pod = resumedPod != null ? resumedPod : createPod(runContext, client, namespace, additionalVars, logger);
                 currentPodName.set(pod.getMetadata().getName());
 
                 return PodRun.builder()
@@ -358,6 +366,9 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
                     .client(client)
                     .podLogService(podLogService)
                     .killed(killed)
+                    .logCheckpoint(logCheckpoint)
+                    .resume(this.resume)
+                    .isResumed(resumedPod != null)
                     .outputFiles(this.outputFiles)
                     .waitRunning(this.waitRunning)
                     .waitForLogInterval(this.waitForLogInterval)
@@ -369,6 +380,7 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
                     .run(pod, additionalVars, validatedInputFiles, rWaitUntilRunning);
             }
         } finally {
+            logCheckpoint.set(null);
             killed.set(false);
             currentPodName.set(null);
             currentNamespace = null;
@@ -417,25 +429,7 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
         return validatedInputFiles;
     }
 
-    // Resumes a pod of the same taskrun when possible (issue #249), otherwise creates a new one
-    private Pod findOrCreatePod(
-        RunContext runContext,
-        KubernetesClient client,
-        String namespace,
-        Map<String, Object> additionalVars,
-        Logger logger) throws Exception {
-        var resumed = PodResumeSelector.findResumable(runContext, client, namespace, this.resume, this.delete, logger);
-        if (resumed != null) {
-            return resumed;
-        }
-
-        // Create new pod if resume is disabled or no suitable pod was found
-        Pod pod = createPod(runContext, client, namespace, additionalVars);
-        logger.info("Pod '{}' is created", pod.getMetadata().getName());
-        return pod;
-    }
-
-    private Pod createPod(RunContext runContext, KubernetesClient client, String namespace, Map<String, Object> additionalVars)
+    private Pod createPod(RunContext runContext, KubernetesClient client, String namespace, Map<String, Object> additionalVars, Logger logger)
         throws java.io.IOException, io.kestra.core.exceptions.IllegalVariableEvaluationException {
         ObjectMeta metadata = InstanceService.fromMap(
             ObjectMeta.class,
@@ -471,11 +465,13 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
             .withSpec(spec)
             .build();
 
-        return PodService.createWithConflictRetry(
+        var created = PodService.createWithConflictRetry(
             runContext.logger(),
             "pod",
             () -> client.pods().inNamespace(namespace).resource(pod).create()
         );
+        logger.info("Pod '{}' is created", created.getMetadata().getName());
+        return created;
     }
 
     /**
@@ -546,6 +542,15 @@ public class PodCreate extends AbstractPod implements RunnableTask<PodCreate.Out
             podStatus.getContainerStatuses().stream().anyMatch(
                 containerStatus -> containerStatus.getState().getTerminated() != null && Objects.equals(containerStatus.getState().getTerminated().getReason(), "ContainerCannotRun")
             );
+    }
+
+    /**
+     * Requests an immediate save of the log position when the worker shuts down, so the attempt resuming the pod
+     * does not log the lines read since the last periodic save again. Never blocks.
+     */
+    @Override
+    public void stop() {
+        Optional.ofNullable(logCheckpoint.get()).ifPresent(LogCheckpoint::saveNow);
     }
 
     /**
