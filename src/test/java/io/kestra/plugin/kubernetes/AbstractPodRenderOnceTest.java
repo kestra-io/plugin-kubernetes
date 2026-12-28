@@ -16,6 +16,7 @@ import io.kestra.core.utils.IdUtils;
 import io.kestra.core.utils.TestsUtils;
 import io.kestra.plugin.kubernetes.core.PodCreate;
 import io.kestra.plugin.kubernetes.shared.models.SideCar;
+import io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol;
 
 import io.fabric8.kubernetes.api.model.Container;
 import io.fabric8.kubernetes.api.model.ContainerBuilder;
@@ -27,6 +28,7 @@ import jakarta.inject.Inject;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.anEmptyMap;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 
@@ -133,6 +135,17 @@ class AbstractPodRenderOnceTest {
 
         assertThat(spec.getContainers().getFirst().getEnv().getFirst().getValue(), is("report"));
         assertThat(runContext.render(task.getOutputFiles()).asList(String.class), is(List.of("report.txt")));
+    }
+
+    @Test
+    void outputFilesOnlyInitContainerMakesWorkingDirectoryWritable() throws Exception {
+        // inputFiles must be null: with inputFiles set, the files container is used instead of the working directory init container
+        var task = task().inputFiles(null).build();
+
+        var spec = applyDefaults(task, runContext(task, Map.of()));
+
+        var initContainer = spec.getInitContainers().getFirst();
+        assertThat(String.join(" ", initContainer.getCommand()), containsString("chmod 0777 " + FileTransferProtocol.WORKING_DIR));
     }
 
     private static PodCreate.PodCreateBuilder<?, ?> task() {

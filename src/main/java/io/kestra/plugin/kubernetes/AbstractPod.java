@@ -520,6 +520,7 @@ public abstract class AbstractPod extends AbstractConnection {
         return container;
     }
 
+    // The main container may run as another user than this init container, so the working directory must be writable by all
     private Container workingDirectoryInitContainer(RunContext runContext, VolumeMount volumeMount) throws IllegalVariableEvaluationException {
         Container container = new ContainerBuilder()
             .withName(INIT_FILES_CONTAINER_NAME)
@@ -530,7 +531,7 @@ public abstract class AbstractPod extends AbstractConnection {
                     "sh",
                     "-c",
                     "echo 'Creating working directory'\n" +
-                        "mkdir -p " + WORKING_DIR + "\n"
+                        "mkdir -p " + WORKING_DIR + " && chmod 0777 " + WORKING_DIR + "\n"
                 )
             )
             .withVolumeMounts(Collections.singletonList(volumeMount))
